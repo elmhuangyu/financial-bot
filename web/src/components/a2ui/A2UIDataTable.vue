@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from "vue";
-import type { A2UIDataTableWidget } from "../../types/a2ui";
+import type { A2UIDataTableWidget, A2UIDataTableColumn } from "../../types/a2ui";
 import { useCurrency } from "../../composables/useCurrency";
 import { usePrivacy } from "../../composables/usePrivacy";
-import { Search, Combine, RotateCcw, Download, Table2 } from "lucide-vue-next";
+import { Search, RotateCcw, Download, Table2 } from "lucide-vue-next";
 
 const props = defineProps<{
   widget: A2UIDataTableWidget;
@@ -19,7 +19,6 @@ const isLoading = ref<boolean>(false);
 
 const searchQuery = ref<string>("");
 const activeFilters = ref<Record<string, string>>({});
-const isAggregateMode = ref<boolean>(false);
 const sortKey = ref<string>("");
 const sortAsc = ref<boolean>(false);
 
@@ -94,7 +93,7 @@ function toggleSort(key: string) {
 }
 
 // Columns definition
-const columns = computed(() => {
+const columns = computed<A2UIDataTableColumn[]>(() => {
   if (props.widget.columns && props.widget.columns.length > 0) {
     return props.widget.columns;
   }
@@ -107,7 +106,7 @@ const columns = computed(() => {
   }));
 });
 
-// Processed Rows (Filtered + Aggregated + Sorted)
+// Processed Rows (Filtered + Sorted)
 const processedRows = computed(() => {
   // 1. Filter
   const filtered = rawRows.value.filter((row) => {
@@ -127,52 +126,9 @@ const processedRows = computed(() => {
     return true;
   });
 
-  // 2. Aggregate if requested
-  const aggKey = props.widget.features?.aggregateBy;
-  let list = filtered;
-  if (isAggregateMode.value && aggKey) {
-    const groupMap: Record<string, any> = {};
-    filtered.forEach((row) => {
-      const primary = String(row[aggKey] || "OTHER");
-      if (!groupMap[primary]) {
-        groupMap[primary] = {
-          ...row,
-          _raw_accounts: new Set([row.account_label || row.account || "Default"]),
-          _raw_tax: new Set([row.tax_treatment || "Taxable"]),
-          _raw_owners: new Set([row.owner || "Primary"]),
-          _is_aggregated: true,
-        };
-      } else {
-        groupMap[primary]._raw_accounts.add(row.account_label || row.account || "Default");
-        groupMap[primary]._raw_tax.add(row.tax_treatment || "Taxable");
-        groupMap[primary]._raw_owners.add(row.owner || "Primary");
-
-        // Sum numeric fields
-        for (const col of columns.value) {
-          if (["currency", "number", "percent"].includes(col.format || "") && col.key !== aggKey) {
-            const numA = parseFloat(String(groupMap[primary][col.key] || 0).replace(/,/g, ""));
-            const numB = parseFloat(String(row[col.key] || 0).replace(/,/g, ""));
-            if (!isNaN(numA) && !isNaN(numB)) {
-              groupMap[primary][col.key] = numA + numB;
-            }
-          }
-        }
-      }
-    });
-
-    list = Object.values(groupMap).map((g) => ({
-      ...g,
-      account_label: Array.from(g._raw_accounts).join(", "),
-      account_count: g._raw_accounts.size,
-      tax_treatment: Array.from(g._raw_tax).join(", "),
-      tax_treatments_list: Array.from(g._raw_tax),
-      owner: Array.from(g._raw_owners).join(", "),
-    }));
-  }
-
-  // 3. Sort
-  if (!sortKey.value) return list;
-  return [...list].sort((a, b) => {
+  // 2. Sort
+  if (!sortKey.value) return filtered;
+  return [...filtered].sort((a, b) => {
     let valA = a[sortKey.value];
     let valB = b[sortKey.value];
     const numA = parseFloat(String(valA || "").replace(/,/g, ""));
@@ -190,7 +146,21 @@ const processedRows = computed(() => {
   });
 });
 
-function formatCell(row: any, col: any): string {
+function getBadgeList(row: any, col: any): string[] {
+  const val = row[col.key];
+  if (val === undefined || val === null || val === "") return [];
+  if (Array.isArray(val)) return val.map((v) => String(v).trim()).filter(Boolean);
+  const strVal = String(val);
+  if (strVal.includes(",")) {
+    return strVal
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [strVal];
+}
+
+function formatCell(row: any, col: A2UIDataTableColumn): string {
   const val = row[col.key];
   if (col.format === "currency") {
     return formatMoney(val, isPrivacyMode.value);
@@ -256,31 +226,11 @@ function exportCsv() {
       </button>
     </div>
 
-    <!-- Controls Toolbar (Stacked below title) -->
+    <!-- Controls Toolbar -->
     <div
-      v-if="
-        widget.features?.aggregateBy ||
-        widget.features?.search !== false ||
-        widget.features?.filters?.length
-      "
+      v-if="widget.features?.search !== false || widget.features?.filters?.length"
       class="flex flex-wrap items-center gap-2 pt-1 pb-3 border-b border-base-300"
     >
-      <!-- Cross-Account Aggregate Assets Button -->
-      <button
-        v-if="widget.features?.aggregateBy"
-        @click="isAggregateMode = !isAggregateMode"
-        class="btn btn-sm gap-1.5 text-xs font-semibold rounded-lg transition-all"
-        :class="
-          isAggregateMode
-            ? 'bg-primary text-white border-primary shadow-sm hover:bg-primary/90'
-            : 'btn-outline border-base-300 text-base-content/70 hover:bg-base-300 hover:text-base-content'
-        "
-        title="Consolidate positions with identical symbols across all accounts"
-      >
-        <Combine class="w-4 h-4" :class="isAggregateMode ? 'text-white' : 'text-primary'" />
-        <span>{{ isAggregateMode ? "Aggregated" : "Aggregate Assets" }}</span>
-      </button>
-
       <!-- Search Input -->
       <div v-if="widget.features?.search !== false" class="relative w-full sm:w-48">
         <Search class="w-4 h-4 absolute left-3 top-2.5 text-base-content/50" />
@@ -297,11 +247,12 @@ function exportCsv() {
         <select
           v-for="f in widget.features.filters"
           :key="f.key"
-          v-model="activeFilters[f.key]"
+          :value="activeFilters[f.key] || ''"
+          @change="activeFilters[f.key] = ($event.target as HTMLSelectElement).value"
           class="select select-sm select-bordered bg-base-300 text-xs rounded-lg text-base-content transition-colors"
           :class="activeFilters[f.key] ? 'border-primary/60 font-semibold' : 'border-base-300'"
         >
-          <option value="">All {{ f.label }}</option>
+          <option value="">All {{ f.label || f.key }}</option>
           <option v-for="opt in filterOptionsMap[f.key] || []" :key="opt" :value="opt">
             {{ opt }}
           </option>
@@ -361,30 +312,22 @@ function exportCsv() {
                     : 'text-left'
               "
             >
-              <!-- Multi-account badge for aggregated positions -->
-              <div
-                v-if="col.key === 'account_label' && row._is_aggregated && row.account_count > 1"
-                class="flex items-center gap-1 font-sans"
-              >
-                <span class="badge badge-xs badge-info font-bold"
-                  >{{ row.account_count }} Accounts</span
-                >
-                <span
-                  class="truncate max-w-[120px] text-[11px] text-base-content/60"
-                  :title="row.account_label"
-                  >{{ row.account_label }}</span
-                >
-              </div>
               <!-- Badge format -->
-              <span
-                v-else-if="col.format === 'badge'"
-                class="badge badge-xs font-semibold"
-                :class="col.badgeColorMap?.[row[col.key]] || 'badge-neutral badge-outline'"
+              <div
+                v-if="col.format === 'badge'"
+                class="flex flex-wrap gap-1 items-center max-w-[240px]"
               >
-                {{ row[col.key] }}
-              </span>
+                <span
+                  v-for="b in getBadgeList(row, col)"
+                  :key="b"
+                  class="badge badge-xs font-semibold whitespace-nowrap"
+                  :class="col.badgeColorMap?.[b] || 'badge-neutral badge-outline'"
+                >
+                  {{ b }}
+                </span>
+              </div>
               <!-- Standard cell -->
-              <span v-else :class="col.key === 'symbol' ? 'font-bold text-base-content' : ''">
+              <span v-else>
                 {{ formatCell(row, col) }}
               </span>
             </td>
@@ -395,10 +338,7 @@ function exportCsv() {
 
     <!-- Table Footer / Count -->
     <div class="flex justify-between items-center text-xs text-base-content/60 font-sans pt-1">
-      <span
-        >Showing {{ processedRows.length }}
-        {{ isAggregateMode ? "consolidated items" : "rows" }}</span
-      >
+      <span>Showing {{ processedRows.length }} rows</span>
     </div>
   </div>
 </template>
