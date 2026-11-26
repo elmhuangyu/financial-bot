@@ -81,7 +81,7 @@ Defines the complete end-to-end technical, enrichment, currency conversion, and 
    - Yahoo Finance reports sectors in the Morningstar-style 11-sector taxonomy, which differs in naming from GICS (e.g. `Technology` vs. GICS "Information Technology", `Consumer Cyclical`/`Consumer Defensive` vs. GICS "Consumer Discretionary"/"Consumer Staples", `Financial Services` vs. "Financials", `Basic Materials` vs. "Materials"). Normalize to this provider taxonomy: `Technology`, `Communication Services`, `Consumer Cyclical`, `Consumer Defensive`, `Financial Services`, `Healthcare`, `Industrials`, `Energy`, `Utilities`, `Real Estate`, `Basic Materials`. Do not label it "GICS".
 4. **Unlisted Institutional Funds Resolution**:
    - Inject benchmark proxy parameters via `custom_overrides` for employer retirement funds without public tickers.
-5. **Unresolved Enrichment Must Be Surfaced**: if a lookup fails or returns incomplete metadata, set the field to `Unclassified` (never silently default to a plausible class such as `US Equities`), record the symbol and reason in `data/output/normalization_exceptions.csv`, and list it in the report's data-quality section.
+5. **Unresolved Enrichment Must Be Surfaced**: if a lookup fails or returns incomplete metadata, set `metadata_resolved = false`, `asset_class = Other` and `asset_subclass`/`sector`/`industry = Unresolved` (never silently default to a plausible class such as `US Equities`); failed lookups are never cached. Derivatives (options, futures) and individual bonds are classified from the statement's asset category (`Derivatives` / `Fixed Income`) and are not sent to the market-data API. For every unresolved row, record the symbol and reason in `data/output/normalization_exceptions.csv`, and list it in the report's data-quality section.
 
 ### 3.4 Multi-Currency Normalization Mathematics
 Convert all financial metrics into the target base currencies (default USD and CAD) using a **per-currency FX map**, not a single scalar rate:
@@ -95,7 +95,7 @@ Convert all financial metrics into the target base currencies (default USD and C
 - **Account NAV Cross-Check**:
   $$\sum_{h \in \text{Holdings}(A)} \text{market\_value\_usd}(h) \approx \text{StatementEndingNAV}(A) \quad (\text{tolerance } \pm \$1.00)$$
 - **Portfolio NAV Reconciliation**: Sum of all normalized holdings must equal sum of all statement ending NAVs.
-- **Unresolved Security Audit**: Report the count and value of `Unclassified` rows and FX exceptions; the run is only "clean" if both are zero, otherwise the gaps are disclosed (never silently defaulted).
+- **Unresolved Security Audit**: Report the count and value of rows with `metadata_resolved = false` and FX exceptions; the run is only "clean" if both are zero, otherwise the gaps are disclosed (never silently defaulted).
 
 ### 3.6 Standard Operating Procedure (SOP)
 ```mermaid
@@ -139,22 +139,25 @@ source,account_id,account_label,owner,account_type,tax_treatment,symbol,asset_na
 | `account_label` | string | Human-readable display label | `Primary Taxable Account` |
 | `owner` | string | Beneficiary owner name | `Primary Holder`, `Joint` |
 | `account_type` | string | Account category | `TFSA`, `RRSP`, `Margin`, `401(k)` |
-| `tax_treatment` | string | Tax regime (`Taxable`, `Tax-Free`, `Tax-Deferred`) | `Tax-Deferred` |
-| `symbol` | string | Ticker symbol or fund identifier | `AAPL`, `SPYM`, `USD.CASH` |
+| `tax_treatment` | string | Tax regime (`Taxable`, `Tax-Free`, `Tax-Deferred`, `Unknown` when the account cannot be matched — never assume `Taxable`) | `Tax-Deferred` |
+| `symbol` | string | Ticker symbol or fund identifier as reported by the source | `AAPL`, `BRK B`, `USD.CASH` |
+| `market_data_symbol` | string | Symbol actually queried at the market-data provider after normalization / user override; empty if not queried (cash, derivatives, bonds, unlisted funds) | `BRK-B`, `XUS.TO` |
 | `asset_name` | string | Descriptive security name | `Apple Inc.`, `US Cash / Settlement` |
-| `asset_class` | string | High-level asset class | `US Equities`, `Digital Assets`, `Cash & Equivalents` |
-| `asset_subclass` | string | Granular security type | `Individual Stock`, `Broad Index ETF`, `Cash` |
-| `sector` | string | Provider (Morningstar/Yahoo) sector or asset category | `Technology`, `Cash`, `Unclassified` |
+| `asset_class` | string | High-level asset class (`US Equities`, `Canadian Equities`, `International Equities`, `Digital Assets`, `Fixed Income`, `Cash & Equivalents`, `Real Estate`, `Commodities`, `Derivatives`, `Other`) | `US Equities`, `Derivatives` |
+| `asset_subclass` | string | Granular security type; `Unresolved` if metadata lookup failed | `Individual Stock`, `Broad Index ETF`, `Unresolved` |
+| `is_fund` | bool | Pooled vehicle (ETF / mutual fund) eligible for look-through | `true` |
+| `metadata_resolved` | bool | `false` if classification metadata could not be retrieved; such rows must appear in `normalization_exceptions.csv` | `true` |
+| `sector` | string | Provider (Morningstar/Yahoo) sector or asset category | `Technology`, `Cash`, `Unresolved` |
 | `industry` | string | Industry group or benchmark index | `Semiconductors`, `S&P 500 Index` |
 | `currency` | string | Denominated currency of the position | `USD`, `CAD` |
 | `quantity` | float | Number of shares, units, or crypto tokens | `150.0` |
 | `close_price_local` | float | Unit market price in denominated currency | `220.50` |
-| `cost_basis_local` | float | Total cost basis in denominated currency | `25000.00` |
+| `cost_basis_local` | float \| null | Total cost basis in denominated currency; null when the source does not report it (never substitute market value) | `25000.00` |
 | `market_value_local`| float | Total market value in denominated currency | `33075.00` |
-| `unrealized_pl_local`| float| Unrealized profit/loss in denominated currency | `8075.00` |
+| `unrealized_pl_local`| float \| null | Unrealized profit/loss in denominated currency; null if cost basis is unknown | `8075.00` |
 | `market_value_usd` | float | Total market value converted to USD | `33075.00` |
-| `cost_basis_usd` | float | Total cost basis converted to USD | `25000.00` |
-| `unrealized_pl_usd` | float | Unrealized profit/loss in USD | `8075.00` |
+| `cost_basis_usd` | float \| null | Total cost basis converted to USD | `25000.00` |
+| `unrealized_pl_usd` | float \| null | Unrealized profit/loss in USD | `8075.00` |
 | `market_value_cad` | float | Total market value converted to CAD | `45535.00` |
-| `cost_basis_cad` | float | Total cost basis converted to CAD | `34418.00` |
-| `unrealized_pl_cad` | float | Unrealized profit/loss in CAD | `11117.00` |
+| `cost_basis_cad` | float \| null | Total cost basis converted to CAD | `34418.00` |
+| `unrealized_pl_cad` | float \| null | Unrealized profit/loss in CAD | `11117.00` |

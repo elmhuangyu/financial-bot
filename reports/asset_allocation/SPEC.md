@@ -79,6 +79,7 @@ For each provider sector $S \in \{\text{Technology}, \text{Communication Service
 4. **Non-Equity & Unattributed Buckets**: Add explicit rows so the table reconciles:
    - `Fixed Income`, `Cash & Equivalents`, `Digital Assets` (direct holdings and fund sleeves where the provider reports asset-class weights).
    - `Unattributed / Residual`: $\text{TotalPortfolioUSD} - \sum_S \text{TotalSectorValue}(S) - \text{non-equity buckets}$, covering fund weights not mapped to any sector and holdings whose look-through failed.
+   - When using `src/core/lookthrough.py`, the sector output already contains `Fixed Income`, `Cash`, `Other Assets` and `Unattributed` buckets; map them to the rows above rather than recomputing. The single-stock output contains residual rows (`__FUND_REMAINDER__`, `__NON_STOCK__`, `__UNRECONCILED__`, flagged `is_residual`): exclude them from the top-N concentration ranking, but use them for the reconciliation check and the coverage disclosure.
 
 #### C. Aggregate Single-Stock Concentration Algorithm
 For each unique underlying stock symbol $T$:
