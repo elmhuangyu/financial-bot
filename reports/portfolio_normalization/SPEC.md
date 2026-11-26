@@ -36,6 +36,7 @@ Defines what the **user** must provide to the system prior to running portfolio 
 - **Account Metadata Mapping**: Account names, beneficiary owners, account types (`TFSA`, `RRSP`, `Margin`, `401(k)`, `HSA`), and tax categories (`Taxable`, `Tax-Free`, `Tax-Deferred`).
 - **Institutional Fund Proxies**: Details / descriptions of unlisted employer retirement funds (e.g., internal fund code matching a benchmark index).
 - **Target Base Currencies**: Reporting base currencies (defaults to `USD` and `CAD`).
+- **Symbol Override Map (optional)**: user-maintained broker-symbol → data-provider-symbol exceptions (e.g. in `data/input/`).
 
 ---
 
@@ -66,33 +67,35 @@ Defines the complete end-to-end technical, enrichment, currency conversion, and 
 1. **Dynamic API Resolution**:
    - Query external market data APIs (e.g., `yfinance.Ticker(symbol).info`).
    - Extract `shortName`/`longName`, `quoteType`, `category`, `sector`, `industry`, `country`.
-2. **Asset Class Taxonomy**:
+   - **Symbol normalization**: convert broker symbols to the data provider's convention with generic rules (e.g. exchange suffixes such as `.TO`/`.V`, share-class separators `BRK B` → `BRK-B`), plus an **optional user override map** for exceptions (stored under `data/input/`, never hardcoded in `src/core/`).
+2. **Asset Class Taxonomy** — classify by **underlying economic exposure, not listing exchange or trading currency**:
    - **Digital Assets**: `category` contains `Digital Assets`/`Crypto`, or `quoteType == "CRYPTOCURRENCY"`.
-   - **Canadian Equities**: `country == "Canada"`, symbol ends with `.TO`/`.V`, or currency is `CAD`.
-   - **International Equities**: `category` contains `Foreign`, `International`, `Emerging`, `Europe`, `Pacific`, or `Global`.
-   - **US Equities**: US-domiciled equity or broad index ETF.
-   - **Fixed Income**: Bond funds, treasuries, aggregate fixed income ETFs.
-   - **Cash & Equivalents**: Cash and currency settlement balances.
-3. **GICS Sector Normalization**:
-   - Normalize into the 11 standard GICS sectors (`Technology`, `Communication Services`, `Consumer Cyclical`, `Consumer Defensive`, `Financial Services`, `Healthcare`, `Industrials`, `Energy`, `Utilities`, `Real Estate`, `Basic Materials`).
+   - **Fixed Income**: bond funds, treasuries, aggregate fixed income ETFs (from fund `category` / asset-class metadata).
+   - **Cash & Equivalents**: cash, settlement balances, money market funds.
+   - **Equity region** (`US Equities`, `Canadian Equities`, `International Equities`):
+     - *Individual stocks*: the issuer's `country`.
+     - *Funds/ETFs*: the fund's category / benchmark description or look-through regional exposure. A Canadian-listed, CAD-priced fund tracking the S&P 500 (e.g. a `.TO` S&P 500 ETF) is **US Equities**; a US-listed fund tracking developed ex-US markets is **International Equities**.
+     - Listing suffix (`.TO`/`.V`) or `currency == CAD` is **never** sufficient evidence of Canadian exposure.
+     - Multi-region funds (e.g. global all-in-one or balanced funds) may be split proportionally using look-through regional/asset-class weights, or labelled `Multi-Asset / Global` if weights are unavailable.
+3. **Sector Normalization (Morningstar / Yahoo sector taxonomy)**:
+   - Yahoo Finance reports sectors in the Morningstar-style 11-sector taxonomy, which differs in naming from GICS (e.g. `Technology` vs. GICS "Information Technology", `Consumer Cyclical`/`Consumer Defensive` vs. GICS "Consumer Discretionary"/"Consumer Staples", `Financial Services` vs. "Financials", `Basic Materials` vs. "Materials"). Normalize to this provider taxonomy: `Technology`, `Communication Services`, `Consumer Cyclical`, `Consumer Defensive`, `Financial Services`, `Healthcare`, `Industrials`, `Energy`, `Utilities`, `Real Estate`, `Basic Materials`. Do not label it "GICS".
 4. **Unlisted Institutional Funds Resolution**:
    - Inject benchmark proxy parameters via `custom_overrides` for employer retirement funds without public tickers.
+5. **Unresolved Enrichment Must Be Surfaced**: if a lookup fails or returns incomplete metadata, set the field to `Unclassified` (never silently default to a plausible class such as `US Equities`), record the symbol and reason in `data/output/normalization_exceptions.csv`, and list it in the report's data-quality section.
 
 ### 3.4 Multi-Currency Normalization Mathematics
-Convert all financial metrics into dual base currencies (USD and CAD):
-- Obtain exchange rate $R_{CAD \to USD}$ (value of 1 CAD in USD) and $R_{USD \to CAD} = \frac{1}{R_{CAD \to USD}}$.
-- **USD Positions**:
-  $$\text{market\_value\_usd} = \text{market\_value\_local}, \quad \text{market\_value\_cad} = \frac{\text{market\_value\_local}}{R_{CAD \to USD}}$$
-- **CAD Positions**:
-  $$\text{market\_value\_usd} = \text{market\_value\_local} \times R_{CAD \to USD}, \quad \text{market\_value\_cad} = \text{market\_value\_local}$$
-- **Other Currencies**:
-  $$\text{market\_value\_usd} = \text{market\_value\_local} \times R_{\text{CURR} \to USD}, \quad \text{market\_value\_cad} = \frac{\text{market\_value\_usd}}{R_{CAD \to USD}}$$
+Convert all financial metrics into the target base currencies (default USD and CAD) using a **per-currency FX map**, not a single scalar rate:
+- Build $\text{FX} = \{\text{CCY} \to R_{\text{CCY} \to \text{USD}}\}$ for every currency present (with $R_{\text{USD} \to \text{USD}} = 1$), from statement-stated rates where available, otherwise market quotes at the statement date. Record source and as-of date per rate.
+- For any position in currency $c$ and base currency $b$:
+  $$\text{value}_b = \text{value}_{\text{local}} \times \frac{R_{c \to \text{USD}}}{R_{b \to \text{USD}}}$$
+- **Unknown currencies**: if a position's currency is missing from the FX map, do not assume 1.0 — flag the row in `normalization_exceptions.csv`, exclude it from converted totals, and report the excluded amount.
+- Cost basis conversion: use the same as-of rate for a consistent snapshot, and note that tax ACB in the home currency requires transaction-date rates (out of scope here).
 
 ### 3.5 Balance Reconciliation & Quality Control
 - **Account NAV Cross-Check**:
   $$\sum_{h \in \text{Holdings}(A)} \text{market\_value\_usd}(h) \approx \text{StatementEndingNAV}(A) \quad (\text{tolerance } \pm \$1.00)$$
 - **Portfolio NAV Reconciliation**: Sum of all normalized holdings must equal sum of all statement ending NAVs.
-- **Unresolved Security Audit**: Verify zero unclassified or missing asset records.
+- **Unresolved Security Audit**: Report the count and value of `Unclassified` rows and FX exceptions; the run is only "clean" if both are zero, otherwise the gaps are disclosed (never silently defaulted).
 
 ### 3.6 Standard Operating Procedure (SOP)
 ```mermaid
@@ -116,6 +119,9 @@ graph TD
 
 Defines the output deliverables generated in `data/output/`.
 
+### 4.0 Exceptions Deliverable (`data/output/normalization_exceptions.csv`)
+`source,account_id,symbol,issue_type,detail,market_value_local,currency` — `issue_type` ∈ {`unresolved_symbol`, `unclassified_asset`, `missing_fx`, `nav_mismatch`}.
+
 ### 4.1 Data Deliverable (`data/output/normalized_holdings.csv`)
 
 The normalization stage produces a canonical CSV dataset adhering strictly to the schema below:
@@ -129,7 +135,7 @@ source,account_id,account_label,owner,account_type,tax_treatment,symbol,asset_na
 | Field Name | Type | Description | Example |
 | :--- | :--- | :--- | :--- |
 | `source` | string | Source institution or statement identifier | `IBKR`, `Manulife` |
-| `account_id` | string | Normalized account key | `U1234567/taxable`, `MANULIFE/rrsp` |
+| `account_id` | string | Normalized account key (mask real account numbers, e.g. last 4 digits) | `IBKR-XXXX1234/taxable`, `GRP-PLAN/rrsp` |
 | `account_label` | string | Human-readable display label | `Primary Taxable Account` |
 | `owner` | string | Beneficiary owner name | `Primary Holder`, `Joint` |
 | `account_type` | string | Account category | `TFSA`, `RRSP`, `Margin`, `401(k)` |
@@ -138,7 +144,7 @@ source,account_id,account_label,owner,account_type,tax_treatment,symbol,asset_na
 | `asset_name` | string | Descriptive security name | `Apple Inc.`, `US Cash / Settlement` |
 | `asset_class` | string | High-level asset class | `US Equities`, `Digital Assets`, `Cash & Equivalents` |
 | `asset_subclass` | string | Granular security type | `Individual Stock`, `Broad Index ETF`, `Cash` |
-| `sector` | string | GICS sector or asset category | `Technology`, `Cash` |
+| `sector` | string | Provider (Morningstar/Yahoo) sector or asset category | `Technology`, `Cash`, `Unclassified` |
 | `industry` | string | Industry group or benchmark index | `Semiconductors`, `S&P 500 Index` |
 | `currency` | string | Denominated currency of the position | `USD`, `CAD` |
 | `quantity` | float | Number of shares, units, or crypto tokens | `150.0` |
