@@ -44,3 +44,7 @@ default-groups = ["dev"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+addopts = "-m 'not network'"
+markers = [
+  "network: performs live market-data requests (excluded by default; run with -m network)",
+]
