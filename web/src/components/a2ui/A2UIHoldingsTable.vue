@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from "vue";
-import type { A2UIHoldingsTableWidget } from "../../types/a2ui";
-import { useCurrency } from "../../composables/useCurrency";
-import { usePrivacy } from "../../composables/usePrivacy";
+import { ref, computed } from "vue";
+import type { A2UIDataTableColumn, A2UIHoldingsTableWidget } from "../../types/a2ui";
+import { parseNumeric } from "../../composables/useCurrency";
+import { useTableData, type TableRow } from "../../composables/useTableData";
 import { resolveBadgeClass } from "../../utils/badgeHelper";
 import { Search, Combine, RotateCcw, Download, Table2 } from "lucide-vue-next";
 
@@ -11,237 +11,119 @@ const props = defineProps<{
   runId: string;
 }>();
 
-const { formatMoney } = useCurrency();
-const { isPrivacyMode, maskNumber } = usePrivacy();
-
-const rawRows = ref<any[]>([]);
-const headers = ref<string[]>([]);
-const isLoading = ref<boolean>(false);
-
-const searchQuery = ref<string>("");
-const activeFilters = ref<Record<string, string>>({});
-const isAggregateMode = ref<boolean>(false);
-const sortKey = ref<string>("");
-const sortAsc = ref<boolean>(false);
-
-async function loadData() {
-  if (props.widget.rows && props.widget.rows.length > 0) {
-    rawRows.value = props.widget.rows;
-    headers.value = props.widget.headers || Object.keys(props.widget.rows[0] || {});
-    return;
-  }
-
-  if (props.widget.sourceCsv) {
-    isLoading.value = true;
-    try {
-      const res = await fetch(
-        `/api/runs/${props.runId}/file?name=${encodeURIComponent(props.widget.sourceCsv)}`,
-      );
-      if (res.ok) {
-        const data = await res.json();
-        headers.value = data.headers || [];
-        rawRows.value = data.rows || [];
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      isLoading.value = false;
-    }
-  }
-}
-
-onMounted(() => {
-  loadData();
-});
-
-watch(
-  () => [props.widget, props.runId],
-  () => {
-    loadData();
-  },
-  { deep: true },
+const {
+  rawRows,
+  isLoading,
+  searchQuery,
+  activeFilters,
+  columns,
+  filterOptionsMap,
+  resetFilters,
+  toggleSort,
+  filterRows,
+  sortRows,
+  formatCell,
+  getBadgeList,
+  exportCsv,
+} = useTableData(
+  () => props.widget,
+  () => props.runId,
 );
 
-// Filter Options extraction for declared filters
-const filterOptionsMap = computed(() => {
-  const map: Record<string, string[]> = {};
-  const declaredFilters = props.widget.features?.filters || [];
-  for (const f of declaredFilters) {
-    if (f.options && f.options.length > 0) {
-      map[f.key] = f.options;
-    } else {
-      const s = new Set<string>();
-      rawRows.value.forEach((r) => {
-        if (r[f.key]) s.add(String(r[f.key]));
-      });
-      map[f.key] = Array.from(s);
-    }
-  }
-  return map;
-});
+const isAggregateMode = ref<boolean>(false);
 
-function resetFilters() {
-  searchQuery.value = "";
-  activeFilters.value = {};
+interface HoldingRow extends TableRow {
+  _is_aggregated?: boolean;
+  account_label?: string;
+  accounts_list?: string[];
+  account_count?: number;
 }
 
-function toggleSort(key: string) {
-  if (sortKey.value === key) {
-    sortAsc.value = !sortAsc.value;
-  } else {
-    sortKey.value = key;
-    sortAsc.value = true;
-  }
+interface GroupAccumulator {
+  row: TableRow;
+  accounts: Set<string>;
+  tax: Set<string>;
+  owners: Set<string>;
 }
 
-// Columns definition
-const columns = computed(() => {
-  if (props.widget.columns && props.widget.columns.length > 0) {
-    return props.widget.columns;
-  }
-  return headers.value.map((h) => ({
-    key: h,
-    label: h.replace(/_/g, " ").toUpperCase(),
-    align: "left" as const,
-    format: "text" as const,
-    sortable: true,
-  }));
-});
+function num(v: unknown): number {
+  const n = parseNumeric(v);
+  return Number.isNaN(n) ? 0 : n;
+}
 
-const totalPortfolioValue = computed(() => {
-  return rawRows.value.reduce((sum, r) => {
-    const v = parseFloat(String(r.market_value_usd || 0).replace(/,/g, ""));
-    return sum + (isNaN(v) ? 0 : v);
-  }, 0);
-});
+const totalPortfolioValue = computed(() =>
+  rawRows.value.reduce((sum, r) => sum + num(r.market_value_usd), 0),
+);
+
+function pctOf(row: TableRow, total: number): number {
+  return total > 0 ? (num(row.market_value_usd) / total) * 100 : 0;
+}
 
 // Processed Rows (Filtered + Aggregated + Sorted)
-const processedRows = computed(() => {
+const processedRows = computed<HoldingRow[]>(() => {
   const total = totalPortfolioValue.value;
-
-  // 1. Filter
-  const filtered = rawRows.value.filter((row) => {
-    for (const [k, val] of Object.entries(activeFilters.value)) {
-      if (val && String(row[k]) !== val) return false;
-    }
-    if (searchQuery.value) {
-      const q = searchQuery.value.trim().toLowerCase();
-      if (q) {
-        const targetKey = columns.value[0]?.key || Object.keys(row)[0];
-        if (targetKey) {
-          const val = String(row[targetKey] ?? "").toLowerCase();
-          if (!val.includes(q)) return false;
-        }
-      }
-    }
-    return true;
-  });
-
-  // 2. Aggregate if requested
+  const filtered = filterRows<TableRow>(rawRows.value);
   const aggKey = props.widget.features?.aggregateBy;
-  let list = filtered.map((r) => {
-    const mval = parseFloat(String(r.market_value_usd || 0).replace(/,/g, ""));
-    const pct = total > 0 && !isNaN(mval) ? (mval / total) * 100 : 0;
-    return {
-      ...r,
-      pct_of_portfolio: r.pct_of_portfolio !== undefined ? r.pct_of_portfolio : pct,
-    };
-  });
+
+  let list: HoldingRow[] = filtered.map((r) => ({
+    ...r,
+    pct_of_portfolio: r.pct_of_portfolio !== undefined ? r.pct_of_portfolio : pctOf(r, total),
+  }));
 
   if (isAggregateMode.value && aggKey) {
-    const groupMap: Record<string, any> = {};
-    filtered.forEach((row) => {
+    const sumCols = columns.value.filter(
+      (col: A2UIDataTableColumn) =>
+        ["currency", "number", "percent"].includes(col.format || "") &&
+        col.key !== aggKey &&
+        col.key !== "pct_of_portfolio",
+    );
+    const groups = new Map<string, GroupAccumulator>();
+    for (const row of filtered) {
       const primary = String(row[aggKey] || "OTHER");
-      if (!groupMap[primary]) {
-        groupMap[primary] = {
-          ...row,
-          _raw_accounts: new Set([row.account_label || row.account || "Default"]),
-          _raw_tax: new Set([row.tax_treatment || "Taxable"]),
-          _raw_owners: new Set([row.owner || "Primary"]),
-          _is_aggregated: true,
-        };
-      } else {
-        groupMap[primary]._raw_accounts.add(row.account_label || row.account || "Default");
-        groupMap[primary]._raw_tax.add(row.tax_treatment || "Taxable");
-        groupMap[primary]._raw_owners.add(row.owner || "Primary");
-
-        // Sum numeric fields
-        for (const col of columns.value) {
-          if (
-            ["currency", "number", "percent"].includes(col.format || "") &&
-            col.key !== aggKey &&
-            col.key !== "pct_of_portfolio"
-          ) {
-            const numA = parseFloat(String(groupMap[primary][col.key] || 0).replace(/,/g, ""));
-            const numB = parseFloat(String(row[col.key] || 0).replace(/,/g, ""));
-            if (!isNaN(numA) && !isNaN(numB)) {
-              groupMap[primary][col.key] = numA + numB;
-            }
-          }
-        }
+      const account = String(row.account_label || row.account || "Default");
+      const tax = String(row.tax_treatment || "Taxable");
+      const owner = String(row.owner || "Primary");
+      const g = groups.get(primary);
+      if (!g) {
+        groups.set(primary, {
+          row: { ...row },
+          accounts: new Set([account]),
+          tax: new Set([tax]),
+          owners: new Set([owner]),
+        });
+        continue;
       }
-    });
+      g.accounts.add(account);
+      g.tax.add(tax);
+      g.owners.add(owner);
+      for (const col of sumCols) {
+        const a = parseNumeric(g.row[col.key] ?? 0);
+        const b = parseNumeric(row[col.key] ?? 0);
+        if (!Number.isNaN(a) && !Number.isNaN(b)) g.row[col.key] = a + b;
+      }
+    }
 
-    list = Object.values(groupMap).map((g) => {
-      const mval = parseFloat(String(g.market_value_usd || 0).replace(/,/g, ""));
-      const pct = total > 0 && !isNaN(mval) ? (mval / total) * 100 : 0;
+    list = Array.from(groups.values()).map((g) => {
+      const accounts = Array.from(g.accounts);
       return {
-        ...g,
-        pct_of_portfolio: pct,
-        account_label: Array.from(g._raw_accounts).join(", "),
-        accounts_list: Array.from(g._raw_accounts),
-        account_count: g._raw_accounts.size,
-        tax_treatment: Array.from(g._raw_tax).join(", "),
-        tax_treatments_list: Array.from(g._raw_tax),
-        owner: Array.from(g._raw_owners).join(", "),
-        owners_list: Array.from(g._raw_owners),
+        ...g.row,
+        _is_aggregated: true,
+        pct_of_portfolio: pctOf(g.row, total),
+        account_label: accounts.join(", "),
+        accounts_list: accounts,
+        account_count: accounts.length,
+        tax_treatment: Array.from(g.tax).join(", "),
+        tax_treatments_list: Array.from(g.tax),
+        owner: Array.from(g.owners).join(", "),
+        owners_list: Array.from(g.owners),
       };
     });
   }
 
-  // 3. Sort
-  if (!sortKey.value) return list;
-  return [...list].sort((a, b) => {
-    let valA = a[sortKey.value];
-    let valB = b[sortKey.value];
-    const numA = parseFloat(String(valA || "").replace(/,/g, ""));
-    const numB = parseFloat(String(valB || "").replace(/,/g, ""));
-    if (!isNaN(numA) && !isNaN(numB)) {
-      valA = numA;
-      valB = numB;
-    } else {
-      valA = String(valA || "").toLowerCase();
-      valB = String(valB || "").toLowerCase();
-    }
-    if (valA < valB) return sortAsc.value ? -1 : 1;
-    if (valA > valB) return sortAsc.value ? 1 : -1;
-    return 0;
-  });
+  return sortRows(list);
 });
 
-function getBadgeList(row: any, col: any): string[] {
-  const val = row[col.key];
-  if (val === undefined || val === null || val === "") return [];
-  if (Array.isArray(val)) return val.map((v) => String(v).trim()).filter(Boolean);
-
-  if (row[`${col.key}s_list`] && Array.isArray(row[`${col.key}s_list`])) {
-    return row[`${col.key}s_list`].map((v: any) => String(v).trim()).filter(Boolean);
-  }
-  if (row[`${col.key}_list`] && Array.isArray(row[`${col.key}_list`])) {
-    return row[`${col.key}_list`].map((v: any) => String(v).trim()).filter(Boolean);
-  }
-
-  const strVal = String(val);
-  if (strVal.includes(",")) {
-    return strVal
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  return [strVal];
-}
-
-function formatBadgeLabel(badgeText: string, col?: any): string {
+function formatBadgeLabel(badgeText: string, col?: A2UIDataTableColumn): string {
   if (!badgeText) return "";
   const key = col?.key?.toLowerCase() || "";
   if (key.includes("tax") || badgeText.toLowerCase().startsWith("tax-")) {
@@ -251,48 +133,6 @@ function formatBadgeLabel(badgeText: string, col?: any): string {
     }
   }
   return badgeText;
-}
-
-function formatCell(row: any, col: any): string {
-  const val = row[col.key];
-  if (col.format === "currency") {
-    return formatMoney(val, isPrivacyMode.value);
-  }
-  if (col.format === "number") {
-    const num = parseFloat(String(val || 0).replace(/,/g, ""));
-    return isNaN(num) ? String(val || "") : maskNumber(num.toLocaleString());
-  }
-  if (col.format === "percent") {
-    const num = parseFloat(String(val || 0).replace(/,/g, ""));
-    if (isNaN(num)) return String(val || "");
-    if (col.key === "pct_of_portfolio" || col.key === "pct" || col.key.includes("weight")) {
-      return `${num.toFixed(2)}%`;
-    }
-    return `${num > 0 ? "+" : ""}${num.toFixed(2)}%`;
-  }
-  return String(val || "");
-}
-
-function exportCsv() {
-  if (!processedRows.value.length) return;
-  const cols = columns.value;
-  const csvContent = [
-    cols.map((c) => `"${c.label}"`).join(","),
-    ...processedRows.value.map((r) =>
-      cols.map((c) => `"${(r[c.key] || "").toString().replace(/"/g, '""')}"`).join(","),
-    ),
-  ].join(
-    "\
-",
-  );
-
-  const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${props.widget.title || "export"}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 </script>
 
@@ -318,7 +158,7 @@ function exportCsv() {
       <!-- Export CSV Button -->
       <button
         v-if="widget.features?.exportCsv !== false"
-        @click="exportCsv"
+        @click="exportCsv(processedRows)"
         class="btn btn-sm btn-outline border-base-300 text-base-content/80 hover:text-base-content gap-1 text-xs self-start sm:self-auto shrink-0"
       >
         <Download class="w-3.5 h-3.5 text-primary" />
@@ -434,7 +274,9 @@ function exportCsv() {
             >
               <!-- Multi-account multi-line list for aggregated positions -->
               <div
-                v-if="col.key === 'account_label' && row._is_aggregated && row.account_count > 1"
+                v-if="
+                  col.key === 'account_label' && row._is_aggregated && (row.account_count ?? 0) > 1
+                "
                 class="flex flex-col gap-1 font-sans py-1 min-w-[140px]"
               >
                 <div class="flex items-center gap-1.5">
@@ -444,7 +286,7 @@ function exportCsv() {
                 </div>
                 <div class="flex flex-col gap-0.5 text-[11px] text-base-content/80 leading-tight">
                   <span
-                    v-for="acc in row.accounts_list || row.account_label.split(', ')"
+                    v-for="acc in row.accounts_list || (row.account_label || '').split(', ')"
                     :key="acc"
                     class="truncate max-w-[220px]"
                     :title="acc"

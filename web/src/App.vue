@@ -7,7 +7,7 @@ import ArchivedDrawer from "./components/ArchivedDrawer.vue";
 import A2UIRenderer from "./components/a2ui/A2UIRenderer.vue";
 import { ArrowUp } from "lucide-vue-next";
 
-const { currentRunId, runManifest, isLoading, fetchRuns, loadRunData } = useRuns();
+const { currentRunId, runManifest, isLoading, error, fetchRuns, loadRunData } = useRuns();
 const { isSidebarCollapsed } = useSidebar();
 
 const scrollViewport = ref<HTMLElement | null>(null);
@@ -54,6 +54,9 @@ onMounted(async () => {
         <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
           <div v-if="isLoading" class="flex justify-center items-center py-32">
             <span class="loading loading-spinner text-primary loading-lg"></span>
+          </div>
+          <div v-else-if="error" role="alert" class="alert alert-error text-sm">
+            {{ error }}
           </div>
           <A2UIRenderer v-else-if="runManifest" :manifest="runManifest" :run-id="currentRunId" />
           <div v-else class="text-center py-24 text-base-content/50">

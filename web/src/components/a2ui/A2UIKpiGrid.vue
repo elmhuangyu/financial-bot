@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import type { Component } from "vue";
 import type { A2UIKpi } from "../../types/a2ui";
-import { useCurrency } from "../../composables/useCurrency";
-import { usePrivacy } from "../../composables/usePrivacy";
+import { useFormatters } from "../../composables/useFormatters";
 import {
   Wallet,
   PieChart,
@@ -18,14 +17,13 @@ import {
   DollarSign,
 } from "lucide-vue-next";
 
-const props = defineProps<{
+defineProps<{
   kpis: A2UIKpi[];
 }>();
 
-const { formatMoney } = useCurrency();
-const { isPrivacyMode, maskNumber } = usePrivacy();
+const { formatValue, formatText } = useFormatters();
 
-const iconMap: Record<string, any> = {
+const iconMap: Record<string, Component> = {
   wallet: Wallet,
   "pie-chart": PieChart,
   "shield-check": ShieldCheck,
@@ -44,19 +42,8 @@ function getIcon(name?: string) {
   return iconMap[name.toLowerCase()] || DollarSign;
 }
 
-function formatValue(kpi: A2UIKpi): string {
-  if (kpi.format === "currency") {
-    return formatMoney(kpi.value, isPrivacyMode.value);
-  }
-  if (kpi.format === "percent") {
-    const num = typeof kpi.value === "number" ? kpi.value : parseFloat(String(kpi.value));
-    return isNaN(num) ? String(kpi.value) : `${num > 0 ? "+" : ""}${num.toFixed(2)}%`;
-  }
-  if (kpi.format === "number") {
-    const num = typeof kpi.value === "number" ? kpi.value : parseFloat(String(kpi.value));
-    return isNaN(num) ? String(kpi.value) : maskNumber(num.toLocaleString());
-  }
-  return String(kpi.value);
+function formatKpi(kpi: A2UIKpi): string {
+  return formatValue(kpi.value, kpi.format);
 }
 
 const colorClassMap: Record<string, string> = {
@@ -92,7 +79,7 @@ const colorClassMap: Record<string, string> = {
           class="text-2xl font-black font-mono tracking-tight"
           :class="colorClassMap[kpi.color || ''] || 'text-base-content'"
         >
-          {{ formatValue(kpi) }}
+          {{ formatKpi(kpi) }}
         </div>
 
         <!-- Optional Change / Badge -->
@@ -105,15 +92,15 @@ const colorClassMap: Record<string, string> = {
             :is="kpi.changeType === 'negative' ? TrendingDown : ArrowUpRight"
             class="w-3.5 h-3.5 mr-1 shrink-0"
           />
-          <span>{{ kpi.change }}</span>
+          <span>{{ formatText(kpi.change) }}</span>
           <span v-if="kpi.subtext" class="text-base-content/50 ml-1.5 font-normal truncate">{{
-            kpi.subtext
+            formatText(kpi.subtext)
           }}</span>
         </div>
 
         <!-- Optional Subtext without change -->
         <div v-else-if="kpi.subtext" class="mt-1 text-xs text-base-content/60 truncate">
-          {{ kpi.subtext }}
+          {{ formatText(kpi.subtext) }}
         </div>
       </div>
     </div>

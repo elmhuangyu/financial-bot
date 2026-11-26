@@ -7,7 +7,7 @@ import { useSidebar } from "../composables/useSidebar";
 import { useTheme } from "../composables/useTheme";
 import { TrendingUp, Eye, EyeOff, RefreshCw, Palette } from "lucide-vue-next";
 
-const { currentCurrency, setCurrency } = useCurrency();
+const { currentCurrency, setCurrency, fxLabel, fxSource } = useCurrency();
 const { isPrivacyMode, togglePrivacy } = usePrivacy();
 const { runs, currentRunId, loadRunData, isLoading } = useRuns();
 const { isSidebarCollapsed, toggleSidebar } = useSidebar();
@@ -73,7 +73,18 @@ const currentRunBadge = computed(() => {
         </button>
 
         <!-- Currency Selector -->
-        <div class="join bg-base-300 rounded-lg p-0.5 border border-base-300">
+        <span
+          v-if="currentCurrency === 'CAD'"
+          class="hidden md:inline text-[10px] font-mono"
+          :class="fxSource === 'default' ? 'text-warning' : 'text-base-content/60'"
+          :title="fxLabel"
+        >
+          {{ fxLabel }}
+        </span>
+        <div
+          class="join bg-base-300 rounded-lg p-0.5 border border-base-300"
+          :title="`Values are stored in USD; CAD uses ${fxLabel}`"
+        >
           <button
             v-for="curr in ['USD', 'CAD'] as const"
             :key="curr"

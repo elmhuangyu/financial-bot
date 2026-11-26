@@ -27,6 +27,7 @@ This skill guides the AI Agent in producing `data/output/ui_manifest.json` on-de
   "title": "Portfolio & Financial Dashboard",
   "asOfDate": "2026-08-25",
   "subtitle": "Multi-Account Asset Allocation & Risk Analysis",
+  "fxRates": { "usdCad": 1.3712, "asOfDate": "2026-08-25", "source": "Bank of Canada daily rate" },
   "kpis": [
     {
       "id": "net-worth",
@@ -51,6 +52,7 @@ This skill guides the AI Agent in producing `data/output/ui_manifest.json` on-de
           "id": "chart-asset-classes",
           "type": "chart",
           "chartType": "donut",
+          "valueFormat": "currency",
           "title": "Asset Class Allocation",
           "labels": ["Equities", "Fixed Income", "Cash"],
           "datasets": [
@@ -132,11 +134,17 @@ This skill guides the AI Agent in producing `data/output/ui_manifest.json` on-de
 - **`chart`**:
   - `chartType`: `"donut"` | `"pie"` | `"bar"` | `"horizontal-bar"` | `"line"`
   - `labels`: array of string categories/dates
-  - `datasets`: array of `{ label?: string, data: number[], backgroundColor?: string[] | string }`
+  - `datasets`: array of `{ label?: string, data: number[], format?: "currency" | "percent" | "number", backgroundColor?: string[] | string }`
+  - `valueFormat` (optional, default `"number"`): `"currency"` | `"percent"` | `"number"`. Drives value-axis ticks and tooltips. Values are converted and currency-prefixed ONLY when this (or the dataset `format`) is `"currency"`, so set it on every chart of USD amounts.
+  - `options` (optional): plain-JSON Chart.js options, deep-merged over the defaults (formatting and privacy callbacks are always kept).
 - **`holdings-table`**: Specialized table supporting position aggregation (`aggregateBy: 'symbol'`), account tag lists, and tax badges.
-- **`data-table`**: Generic tabular widget with `sourceCsv`, `columns` (`key`, `label`, `align`, `format`, `sortable`), `features` (`search`, `sort`, `filters`, `exportCsv`).
+- **`data-table`**: Generic tabular widget with `sourceCsv`, `columns` (`key`, `label`, `align`, `format`, `sortable`, optional `signed` for percent columns: show a leading "+"; defaults to unsigned for weight/allocation/`pct_of*` keys and signed otherwise), `features` (`search`, `sort`, `filters`, `exportCsv`).
 - **`key-val-list`**: Progress bar items list (`items`: `[{ label, value, format, progressPct, color }]`).
 - **`markdown`**: Markdown file viewer (`sourceMd`: filename in `data/output/` or inline `content`). Automatically renders Mermaid diagrams and KaTeX LaTeX formulas.
+
+### Top-Level `fxRates` (Recommended)
+- `fxRates.usdCad`: CAD per 1 USD, used by the USD/CAD toggle. Look up the current rate when generating the manifest and record `asOfDate` and `source`. If it is omitted, the dashboard falls back to a built-in default rate and labels it "default, not from run" in the header.
+- The server validates `ui_manifest.json` minimally (`title` string; `tabs[]` with `id` and `widgets[]`; each widget with `id` and a known `type`; `fxRates.usdCad` positive) and returns HTTP 422 with the reason otherwise.
 
 ### Field Enums
 - **`format`**: `"currency"` | `"percent"` | `"number"` | `"string"` | `"text"` | `"badge"`

@@ -1,28 +1,15 @@
 <script setup lang="ts">
-import type { A2UIKeyValListWidget } from "../../types/a2ui";
-import { useCurrency } from "../../composables/useCurrency";
-import { usePrivacy } from "../../composables/usePrivacy";
+import type { A2UIKeyValItem, A2UIKeyValListWidget } from "../../types/a2ui";
+import { useFormatters } from "../../composables/useFormatters";
 
-const props = defineProps<{
+defineProps<{
   widget: A2UIKeyValListWidget;
 }>();
 
-const { formatMoney } = useCurrency();
-const { isPrivacyMode, maskNumber } = usePrivacy();
+const { formatValue, formatText } = useFormatters();
 
-function formatVal(item: any): string {
-  if (item.format === "currency") {
-    return formatMoney(item.value, isPrivacyMode.value);
-  }
-  if (item.format === "percent") {
-    const num = typeof item.value === "number" ? item.value : parseFloat(String(item.value));
-    return isNaN(num) ? String(item.value) : `${num > 0 ? "+" : ""}${num.toFixed(2)}%`;
-  }
-  if (item.format === "number") {
-    const num = typeof item.value === "number" ? item.value : parseFloat(String(item.value));
-    return isNaN(num) ? String(item.value) : maskNumber(num.toLocaleString());
-  }
-  return String(item.value);
+function formatVal(item: A2UIKeyValItem): string {
+  return formatValue(item.value, item.format);
 }
 
 const colorClassMap: Record<string, string> = {
@@ -52,7 +39,7 @@ const colorClassMap: Record<string, string> = {
           <span class="font-mono text-base-content font-bold">
             {{ formatVal(item) }}
             <span v-if="item.subtext" class="text-base-content/50 font-normal ml-1 font-sans"
-              >({{ item.subtext }})</span
+              >({{ formatText(item.subtext) }})</span
             >
           </span>
         </div>

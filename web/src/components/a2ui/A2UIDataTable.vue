@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from "vue";
-import type { A2UIDataTableWidget, A2UIDataTableColumn } from "../../types/a2ui";
-import { useCurrency } from "../../composables/useCurrency";
-import { usePrivacy } from "../../composables/usePrivacy";
+import { computed } from "vue";
+import type { A2UIDataTableWidget } from "../../types/a2ui";
+import { useTableData } from "../../composables/useTableData";
 import { resolveBadgeClass } from "../../utils/badgeHelper";
 import { Search, RotateCcw, Download, Table2 } from "lucide-vue-next";
 
@@ -11,193 +10,26 @@ const props = defineProps<{
   runId: string;
 }>();
 
-const { formatMoney } = useCurrency();
-const { isPrivacyMode, maskNumber } = usePrivacy();
-
-const rawRows = ref<any[]>([]);
-const headers = ref<string[]>([]);
-const isLoading = ref<boolean>(false);
-
-const searchQuery = ref<string>("");
-const activeFilters = ref<Record<string, string>>({});
-const sortKey = ref<string>("");
-const sortAsc = ref<boolean>(false);
-
-async function loadData() {
-  if (props.widget.rows && props.widget.rows.length > 0) {
-    rawRows.value = props.widget.rows;
-    headers.value = props.widget.headers || Object.keys(props.widget.rows[0] || {});
-    return;
-  }
-
-  if (props.widget.sourceCsv) {
-    isLoading.value = true;
-    try {
-      const res = await fetch(
-        `/api/runs/${props.runId}/file?name=${encodeURIComponent(props.widget.sourceCsv)}`,
-      );
-      if (res.ok) {
-        const data = await res.json();
-        headers.value = data.headers || [];
-        rawRows.value = data.rows || [];
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      isLoading.value = false;
-    }
-  }
-}
-
-onMounted(() => {
-  loadData();
-});
-
-watch(
-  () => [props.widget, props.runId],
-  () => {
-    loadData();
-  },
-  { deep: true },
+const {
+  rawRows,
+  isLoading,
+  searchQuery,
+  activeFilters,
+  columns,
+  filterOptionsMap,
+  resetFilters,
+  toggleSort,
+  filterRows,
+  sortRows,
+  formatCell,
+  getBadgeList,
+  exportCsv,
+} = useTableData(
+  () => props.widget,
+  () => props.runId,
 );
 
-// Filter Options extraction for declared filters
-const filterOptionsMap = computed(() => {
-  const map: Record<string, string[]> = {};
-  const declaredFilters = props.widget.features?.filters || [];
-  for (const f of declaredFilters) {
-    if (f.options && f.options.length > 0) {
-      map[f.key] = f.options;
-    } else {
-      const s = new Set<string>();
-      rawRows.value.forEach((r) => {
-        if (r[f.key]) s.add(String(r[f.key]));
-      });
-      map[f.key] = Array.from(s);
-    }
-  }
-  return map;
-});
-
-function resetFilters() {
-  searchQuery.value = "";
-  activeFilters.value = {};
-}
-
-function toggleSort(key: string) {
-  if (sortKey.value === key) {
-    sortAsc.value = !sortAsc.value;
-  } else {
-    sortKey.value = key;
-    sortAsc.value = true;
-  }
-}
-
-// Columns definition
-const columns = computed<A2UIDataTableColumn[]>(() => {
-  if (props.widget.columns && props.widget.columns.length > 0) {
-    return props.widget.columns;
-  }
-  return headers.value.map((h) => ({
-    key: h,
-    label: h.replace(/_/g, " ").toUpperCase(),
-    align: "left" as const,
-    format: "text" as const,
-    sortable: true,
-  }));
-});
-
-// Processed Rows (Filtered + Sorted)
-const processedRows = computed(() => {
-  // 1. Filter
-  const filtered = rawRows.value.filter((row) => {
-    for (const [k, val] of Object.entries(activeFilters.value)) {
-      if (val && String(row[k]) !== val) return false;
-    }
-    if (searchQuery.value) {
-      const q = searchQuery.value.trim().toLowerCase();
-      if (q) {
-        const targetKey = columns.value[0]?.key || Object.keys(row)[0];
-        if (targetKey) {
-          const val = String(row[targetKey] ?? "").toLowerCase();
-          if (!val.includes(q)) return false;
-        }
-      }
-    }
-    return true;
-  });
-
-  // 2. Sort
-  if (!sortKey.value) return filtered;
-  return [...filtered].sort((a, b) => {
-    let valA = a[sortKey.value];
-    let valB = b[sortKey.value];
-    const numA = parseFloat(String(valA || "").replace(/,/g, ""));
-    const numB = parseFloat(String(valB || "").replace(/,/g, ""));
-    if (!isNaN(numA) && !isNaN(numB)) {
-      valA = numA;
-      valB = numB;
-    } else {
-      valA = String(valA || "").toLowerCase();
-      valB = String(valB || "").toLowerCase();
-    }
-    if (valA < valB) return sortAsc.value ? -1 : 1;
-    if (valA > valB) return sortAsc.value ? 1 : -1;
-    return 0;
-  });
-});
-
-function getBadgeList(row: any, col: any): string[] {
-  const val = row[col.key];
-  if (val === undefined || val === null || val === "") return [];
-  if (Array.isArray(val)) return val.map((v) => String(v).trim()).filter(Boolean);
-  const strVal = String(val);
-  if (strVal.includes(",")) {
-    return strVal
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  return [strVal];
-}
-
-function formatCell(row: any, col: A2UIDataTableColumn): string {
-  const val = row[col.key];
-  if (col.format === "currency") {
-    return formatMoney(val, isPrivacyMode.value);
-  }
-  if (col.format === "number") {
-    const num = parseFloat(String(val || 0).replace(/,/g, ""));
-    return isNaN(num) ? String(val || "") : maskNumber(num.toLocaleString());
-  }
-  if (col.format === "percent") {
-    const num = parseFloat(String(val || 0).replace(/,/g, ""));
-    return isNaN(num) ? String(val || "") : `${num > 0 ? "+" : ""}${num.toFixed(2)}%`;
-  }
-  return String(val || "");
-}
-
-function exportCsv() {
-  if (!processedRows.value.length) return;
-  const cols = columns.value;
-  const csvContent = [
-    cols.map((c) => `"${c.label}"`).join(","),
-    ...processedRows.value.map((r) =>
-      cols.map((c) => `"${(r[c.key] || "").toString().replace(/"/g, '""')}"`).join(","),
-    ),
-  ].join(
-    "\
-",
-  );
-
-  const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${props.widget.title || "export"}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
-}
+const processedRows = computed(() => sortRows(filterRows(rawRows.value)));
 </script>
 
 <template>
@@ -222,7 +54,7 @@ function exportCsv() {
       <!-- Export CSV Button -->
       <button
         v-if="widget.features?.exportCsv !== false"
-        @click="exportCsv"
+        @click="exportCsv(processedRows)"
         class="btn btn-sm btn-outline border-base-300 text-base-content/80 hover:text-base-content gap-1 text-xs self-start sm:self-auto shrink-0"
       >
         <Download class="w-3.5 h-3.5 text-primary" />

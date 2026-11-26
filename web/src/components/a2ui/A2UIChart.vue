@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted, watch, onBeforeUnmount, nextTick } from "vue";
-import { Chart, registerables } from "chart.js";
+import { Chart, registerables, type ChartConfiguration, type TooltipItem } from "chart.js";
 import type { A2UIChartWidget } from "../../types/a2ui";
 import { useCurrency } from "../../composables/useCurrency";
 import { usePrivacy } from "../../composables/usePrivacy";
+import { useFormatters, type NumericFormat } from "../../composables/useFormatters";
+import { deepMerge } from "../../utils/deepMerge";
 
 Chart.register(...registerables);
 
@@ -11,11 +13,22 @@ const props = defineProps<{
   widget: A2UIChartWidget;
 }>();
 
-const { formatMoney } = useCurrency();
+const { currentCurrency, fxRateUsdCad } = useCurrency();
 const { isPrivacyMode } = usePrivacy();
+const { formatValue, formatTick } = useFormatters();
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 let chartInstance: Chart | null = null;
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
+}
+
+/** Ensure obj[key] is an object and return it (used to re-attach callbacks after merge). */
+function child(obj: Record<string, unknown>, key: string): Record<string, unknown> {
+  if (typeof obj[key] !== "object" || obj[key] === null) obj[key] = {};
+  return obj[key] as Record<string, unknown>;
+}
 
 function renderChart() {
   if (!canvasRef.value) return;
@@ -29,6 +42,9 @@ function renderChart() {
   // Chart.js uses 'doughnut', normalize 'donut' to 'doughnut'
   const chartType = isHorizontal ? "bar" : rawType === "donut" ? "doughnut" : rawType;
   const isDonutOrPie = chartType === "doughnut" || chartType === "pie";
+  // Values are only treated as money when the schema says so.
+  const widgetFormat: NumericFormat = props.widget.valueFormat ?? "number";
+  const valueAxis = isHorizontal ? "x" : "y";
 
   const defaultColors = [
     "#22c55e",
@@ -60,14 +76,26 @@ function renderChart() {
     pointHoverRadius: ds.pointHoverRadius ?? (chartType === "line" ? 5 : undefined),
   }));
 
-  const configOptions: any = {
+  // Privacy- and currency-aware callbacks. Re-attached after merging manifest options so
+  // they can never be dropped by a user-supplied `options.plugins` / `options.scales`.
+  const tooltipLabel = (context: TooltipItem<"bar">) => {
+    const ds = props.widget.datasets?.[context.datasetIndex];
+    const label = context.dataset.label || context.label || "";
+    const val = isDonutOrPie ? context.raw : (asRecord(context.parsed)[valueAxis] ?? context.raw);
+    return ` ${label}: ${formatValue(val, ds?.format ?? widgetFormat)}`;
+  };
+  const tickLabel = (value: string | number) => formatTick(value, widgetFormat);
+
+  const userOptions = asRecord(props.widget.options);
+  const baseOptions: Record<string, unknown> = {
     responsive: true,
     maintainAspectRatio: false,
     indexAxis: isHorizontal ? "y" : "x",
     plugins: {
       legend: {
         display:
-          props.widget.options?.plugins?.legend?.display ?? (isDonutOrPie || chartType === "line"),
+          asRecord(asRecord(userOptions.plugins).legend).display ??
+          (isDonutOrPie || chartType === "line"),
         position: isDonutOrPie ? "right" : "top",
         labels: {
           color: "#94a3b8",
@@ -86,63 +114,40 @@ function renderChart() {
         padding: 10,
         boxPadding: 4,
         usePointStyle: true,
-        callbacks: {
-          label: (context: any) => {
-            const label = context.dataset.label || context.label || "";
-            const val =
-              context.parsed?.y !== undefined && !isHorizontal
-                ? context.parsed.y
-                : context.parsed?.x !== undefined && isHorizontal
-                  ? context.parsed.x
-                  : context.raw;
-            if (typeof val === "number" && val >= 1000) {
-              return ` ${label}: ${formatMoney(val, isPrivacyMode.value)}`;
-            }
-            return ` ${label}: ${val}`;
-          },
-        },
       },
     },
   };
 
   if (!isDonutOrPie) {
-    configOptions.scales = {
+    baseOptions.scales = {
       x: {
         grid: { color: "rgba(100, 116, 139, 0.15)" },
         ticks: { color: "#64748b", font: { size: 10 } },
       },
       y: {
         grid: { color: "rgba(100, 116, 139, 0.15)" },
-        ticks: {
-          color: "#64748b",
-          font: { size: 10 },
-          callback: (value: any) => {
-            if (typeof value === "number") {
-              if (value >= 1_000_000_000) return `$${(value / 1_000_000_000).toFixed(1)}B`;
-              if (value >= 1_000_000) return `$${(value / 1_000_000).toFixed(1)}M`;
-              if (value >= 10_000) return `$${(value / 1_000).toFixed(0)}k`;
-            }
-            return value;
-          },
-        },
+        ticks: { color: "#64748b", font: { size: 10 } },
       },
     };
   } else {
-    configOptions.cutout = "65%";
+    baseOptions.cutout = "65%";
+  }
+
+  const options = deepMerge(baseOptions, userOptions);
+  child(child(child(options, "plugins"), "tooltip"), "callbacks").label = tooltipLabel;
+  if (!isDonutOrPie) {
+    child(child(child(options, "scales"), valueAxis), "ticks").callback = tickLabel;
   }
 
   try {
     chartInstance = new Chart(canvasRef.value, {
-      type: chartType as any,
+      type: chartType,
       data: {
         labels: props.widget.labels || [],
         datasets,
       },
-      options: {
-        ...configOptions,
-        ...props.widget.options,
-      },
-    });
+      options,
+    } as unknown as ChartConfiguration);
   } catch (err) {
     console.error("Failed to create Chart.js instance:", err);
   }
@@ -155,7 +160,7 @@ onMounted(() => {
 });
 
 watch(
-  () => [props.widget, isPrivacyMode.value],
+  () => [props.widget, isPrivacyMode.value, currentCurrency.value, fxRateUsdCad.value],
   () => {
     nextTick(() => {
       renderChart();
