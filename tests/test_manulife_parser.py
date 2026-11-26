@@ -49,3 +49,33 @@ Member required	100.00	100.00	10,000.00
   assert len(positions) == 1
   assert positions[0].symbol == "ML_9999"
   assert positions[0].market_value == pytest.approx(10000.0)
+  # Cost basis / P&L are not reported by the statement: unknown, never market value.
+  assert positions[0].cost_basis is None
+  assert positions[0].unrealized_pl is None
+
+
+def test_year_ranges_are_not_fund_headers():
+  sample_text = """Statement period 2025 - 2026
+2026 - 2027 contribution year
+Image icon 1234 - Synthetic Balanced Fund
+Contribution category	Number	Unit value	Current value ($)
+Member required	10.00	20.000	200.00
+  TOTAL	$200.00
+"""
+  parser = ManulifeParser()
+  positions = parser.parse_text(sample_text)
+  assert [p.symbol for p in positions] == ["ML_1234"]
+  assert parser.warnings == []
+
+
+def test_reconciliation_mismatch_warns(caplog):
+  sample_text = """Image icon 4321 - Synthetic Bond Fund
+Member required	10.00	20.000	250.00
+  TOTAL	$300.00
+"""
+  parser = ManulifeParser()
+  with caplog.at_level("WARNING"):
+    positions = parser.parse_text(sample_text)
+  assert positions[0].market_value == pytest.approx(300.0)
+  assert len(parser.warnings) == 2  # units x price != value, and rows != TOTAL
+  assert "4321" in caplog.text
