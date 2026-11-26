@@ -10,7 +10,7 @@ The Asset Class & Sector Allocation Report provides a strategic, portfolio-wide 
 
 ### Core Objectives:
 1. **Strategic Asset Allocation**: Group normalized holdings into canonical asset classes (US Equities, Canadian Equities, International Equities, Fixed Income, Digital Assets, Cash & Equivalents).
-2. **True Economic Sector Look-Through**: Decompose broad index ETFs and thematic funds to report actual underlying economic sector exposures across the 11 GICS sectors.
+2. **True Economic Sector Look-Through**: Decompose broad index ETFs and thematic funds to report actual underlying economic sector exposures across the 11 provider (Morningstar/Yahoo) sectors.
 3. **Aggregate Single-Stock Concentration**: Penetrate ETF holdings to compute true consolidated single-stock exposures (combining direct individual equity holdings and indirect ETF constituents).
 4. **Tax & Ownership Distribution**: Analyze capital distribution across tax categories (`Taxable`, `Tax-Free`, `Tax-Deferred`) and family/individual account owners.
 5. **Visual Allocation Pie Charts**: Render Mermaid pie chart visualizations for every categorical allocation dimension (Asset Class, Sector Look-Through, Tax Treatment, Account Ownership).
@@ -51,8 +51,9 @@ ETFs and mutual funds represent bundled baskets of underlying securities. Direct
 - **Public ETFs / Funds**: Dynamically query market data APIs (e.g., `yfinance.Ticker(symbol).funds_data`):
   - `sector_weightings`: Dictionary of sector weights $\{S_k: W_{\text{sector}}(e, S_k)\}$.
   - `top_holdings`: Table of constituent symbols, company names, and weights $\{T_i: (N_i, W_{\text{holding}}(e, T_i))\}$.
+  - **Coverage limits**: `top_holdings` typically returns only the **top ~10** constituents, so indirect single-stock exposure is a **lower bound** (true exposure ≥ reported). `sector_weightings` covers only the equity sleeve: for funds holding bonds, cash, or other assets the weights sum to **less than 100%** — the remainder is the fund's non-equity / unattributed share.
 - **Unlisted / Institutional Funds**: For employer retirement plans lacking public tickers, dynamically inject a benchmark profile matching the underlying tracked index composition via `custom_fund_profiles`.
-- **Dynamic FX Rates**: Query real-time FX rates (e.g., `USDCAD=X`) or extract stated exchange rates to value all assets in USD and CAD.
+- **Dynamic FX Rates**: Use the per-currency FX map from normalization (statement-stated or market rates such as `USDCAD=X`) to value all assets in USD and CAD; record rates and as-of dates.
 
 ### 3.3 Mathematical Models & Aggregation Algorithms
 
@@ -67,7 +68,7 @@ ETFs and mutual funds represent bundled baskets of underlying securities. Direct
 - **Account Ownership Roll-Up & Pie Chart**: Group positions by `owner`, compute total USD, CAD, percentage share, and generate a companion Mermaid pie chart (`pie title Allocation by Account Owner`).
 
 #### B. Economic Sector Look-Through Algorithm
-For each GICS sector $S \in \{\text{Technology}, \text{Communication Services}, \dots, \text{Basic Materials}\}$:
+For each provider sector $S \in \{\text{Technology}, \text{Communication Services}, \dots, \text{Basic Materials}\}$:
 1. **Direct Value Contribution**:
    $$\text{DirectValue}(S) = \sum_{h \in \text{Direct Equities/Cash/Crypto}, \text{Sector}(h) = S} \text{market\_value\_usd}(h)$$
 2. **Indirect ETF Value Contribution**:
@@ -75,6 +76,9 @@ For each GICS sector $S \in \{\text{Technology}, \text{Communication Services}, 
 3. **Total Sector Exposure & Portfolio Percentage**:
    $$\text{TotalSectorValue}(S) = \text{DirectValue}(S) + \text{IndirectValue}(S)$$
    $$\text{SectorPct}(S) = \frac{\text{TotalSectorValue}(S)}{\text{TotalPortfolioUSD}} \times 100\%$$
+4. **Non-Equity & Unattributed Buckets**: Add explicit rows so the table reconciles:
+   - `Fixed Income`, `Cash & Equivalents`, `Digital Assets` (direct holdings and fund sleeves where the provider reports asset-class weights).
+   - `Unattributed / Residual`: $\text{TotalPortfolioUSD} - \sum_S \text{TotalSectorValue}(S) - \text{non-equity buckets}$, covering fund weights not mapped to any sector and holdings whose look-through failed.
 
 #### C. Aggregate Single-Stock Concentration Algorithm
 For each unique underlying stock symbol $T$:
@@ -89,9 +93,11 @@ For each unique underlying stock symbol $T$:
    $$\text{TotalStockExposure}(T) = \text{DirectStockValue}(T) + \text{IndirectStockValue}(T)$$
    $$\text{StockPct}(T) = \frac{\text{TotalStockExposure}(T)}{\text{TotalPortfolioUSD}} \times 100\%$$
 5. Sort all securities in descending order of $\text{TotalStockExposure}(T)$ to report top portfolio concentrations.
+6. **Lower-Bound Disclosure**: Because only top constituents are available, label indirect and total exposures as lower bounds and report the share of each fund's value covered by its returned top holdings ($\sum_i W_{\text{holding}}(e, T_i)$).
 
 ### 3.4 Reconciliation & Quality Control
-- Validate that the sum of direct and indirect sector exposures equals Total Portfolio USD ($100.00\%$).
+- Validate that sector exposures **plus** the non-equity and `Unattributed / Residual` buckets equal Total Portfolio USD (100% within rounding). A negative residual indicates double counting and must be investigated; a large residual must be explained in the report.
+- List funds whose look-through failed or returned no data (they flow entirely into `Unattributed / Residual`).
 - Reconcile account totals against statement NAVs.
 
 ### 3.5 Standard Operating Procedure (SOP)
@@ -123,8 +129,8 @@ Defines the publication-grade deliverables generated in `data/output/`.
 
 **Statement Date**: <Statement_Date_or_Period>  
 **Generated At**: <Timestamp_UTC>  
-**FX Rate Assumed**: 1 CAD = <CAD_TO_USD_Rate> USD (1 USD = <USD_TO_CAD_Rate> CAD)  
-**Deliverable CSV**: [`normalized_holdings.csv`](../../data/output/normalized_holdings.csv)
+**FX Rates (per currency)**: <CCY_1> = <Rate_1> USD, ... (source / as-of: <FX_Source>)  
+**Deliverable CSV**: [`normalized_holdings.csv`](normalized_holdings.csv)
 
 ---
 
@@ -157,13 +163,15 @@ pie title Asset Class Allocation
 
 ## 3. ETF Look-Through: True Economic Sector Allocation
 
-*Note: Broad index ETFs and thematic ETFs are decomposed into their constituent GICS sector weights dynamically fetched from market data.*
+*Note: ETFs are decomposed into provider (Morningstar/Yahoo) sector weights fetched from market data. Sector weights cover only funds' equity sleeves; non-equity and unattributed amounts are shown as separate rows.*
 
 | Sector | Direct Stock Value (USD) | ETF Look-Through Value (USD) | Total True Exposure (USD) | Total True Exposure (CAD) | % of Portfolio |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 <!-- Dynamically iterate sorted Sectors -->
 | **<Sector_Name>** | $<Direct_USD> | $<Indirect_USD> | **$<Total_USD>** | $<Total_CAD> | **<Pct>%** |
-| **Total** | | | **$<Total_USD>** | **$<Total_CAD>** | **100.00%** |
+| Fixed Income / Cash / Digital Assets | $<Direct_USD> | $<Indirect_USD> | $<Total_USD> | $<Total_CAD> | <Pct>% |
+| *Unattributed / Residual* | | | $<Residual_USD> | $<Residual_CAD> | <Residual_Pct>% |
+| **Total** | | | **$<Total_USD>** | **$<Total_CAD>** | **<Reconciled_Pct>%** |
 
 ```mermaid
 pie title True Economic Sector Allocation (Look-Through)
@@ -175,7 +183,7 @@ pie title True Economic Sector Allocation (Look-Through)
 
 ## 4. ETF Look-Through: Aggregate Single-Stock Exposure
 
-*This table merges direct individual stock holdings with underlying weights held through broad-market and thematic ETFs.*
+*This table merges direct individual stock holdings with underlying weights held through ETFs. Indirect exposure uses only each fund's top reported holdings (typically ~10), so values are **lower bounds**.*
 
 | Rank | Symbol | Company / Asset Name | Direct Value (USD) | Indirect via ETFs (USD) | Total Real Exposure (USD) | % of Portfolio | Key Contributing ETFs |
 | :---: | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -233,7 +241,8 @@ pie title Allocation by Account Owner
 ## 8. Assumptions & Methodology
 
 - **Look-Through Source**: Real-time sector weighting and top holding breakdowns extracted dynamically via Yahoo Finance API (`yfinance.funds_data`) and benchmark index composition standards for institutional unlisted funds.
-- **FX Normalization**: 1 CAD = <CAD_TO_USD_Rate> USD (derived from statement or market exchange rates).
+- **Look-Through Coverage**: Single-stock exposures are lower bounds (top-holdings only); top-holding coverage per fund: <Coverage_Summary>. Funds without look-through data: <Failed_Funds_or_None>.
+- **FX Normalization**: per-currency rates as listed in the header (derived from statement or market exchange rates).
 - **Disclaimer**: *This report is strictly for informational and quantitative personal finance tracking purposes and does not constitute formal tax, legal, or investment advice.*
 ```
 
