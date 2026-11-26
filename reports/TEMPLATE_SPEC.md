@@ -26,6 +26,7 @@ Defines what the **user** must provide to the system prior to report generation.
 
 ### 2.2 User Parameters & Assumptions (if applicable)
 - **Financial Profile / Goals**: [e.g., Target retirement age, annual retirement spending goal, country / tax residency, risk tolerance profile]
+- **Modeling Assumptions** (if projecting): [e.g., return basis (nominal vs. real), capital market assumptions and their source, inflation, random seed]
 - **Custom Asset Mapping / Overrides**: [e.g., Descriptions of unlisted employer retirement funds, private equity holdings, or custom benchmark proxies]
 
 ---
@@ -39,9 +40,9 @@ Defines the complete end-to-end technical, mathematical, and enrichment workflow
 - Extract raw positions, settlement cash balances, and link account identifiers to canonical tax categories (`Taxable`, `Tax-Free`, `Tax-Deferred`) and account owners.
 
 ### 3.2 Dynamic Market Data Enrichment
-- **Public Securities**: Query external market APIs (e.g., `yfinance`) dynamically to resolve legal security names, asset classes, GICS sectors, industries, and quote types without static ticker lists.
+- **Public Securities**: Query external market APIs (e.g., `yfinance`) dynamically to resolve legal security names, asset classes, sectors (provider taxonomy, e.g. Morningstar/Yahoo — not GICS unless the source is GICS), industries, and quote types without static ticker lists.
 - **Fund Constituent Look-Through**: Retrieve dynamic sector weightings and top constituent holdings for ETFs and mutual funds.
-- **FX Normalization**: Fetch current or statement-date exchange rates (e.g., USD/CAD) to convert all values into standard base currencies.
+- **FX Normalization**: Build a per-currency FX map (statement-date or market rates) to convert all values into the reporting currency; flag currencies missing from the map rather than assuming a rate.
 - **Unlisted / Private Assets**: Map unlisted institutional funds to representative benchmark proxies based on user configuration.
 
 ### 3.3 Mathematical Models & Calculation Logic
@@ -53,12 +54,12 @@ Defines the complete end-to-end technical, mathematical, and enrichment workflow
 
 ### 3.4 Reconciliation & Quality Control
 - **Account NAV Cross-Check**: Ensure the sum of normalized holdings matches raw statement Net Asset Values (NAVs) within tolerance (e.g., $\pm \$1.00$).
-- **Data Integrity Audit**: Flag unresolved tickers or unclassified asset lines.
+- **Data Integrity Audit**: Flag unresolved tickers or unclassified asset lines and disclose them in the report (never silently default).
 
 ### 3.5 Standard Operating Procedure (SOP)
 1. **Ad-hoc Processing**: Write and execute processing scripts in `data/tmp/<script_name>.py` via `uv run`.
 2. **Verification**: Verify terminal execution logs and reconciliation checks.
-3. **Artifact Generation**: Export final Markdown report and structured datasets to `data/output/`.
+3. **Artifact Generation**: Export final Markdown report and structured datasets to `data/output/`, plus `data/output/run_manifest.json` (AGENTS.md §8). Produce an HTML dashboard only if the user explicitly requested one.
 4. **Promotion (Optional)**: If parsing or calculation logic is generic and reusable, promote to `src/core/` with comprehensive unit tests under `tests/`.
 
 ---
@@ -74,7 +75,7 @@ Defines the publication-grade deliverables generated in `data/output/`.
 
 **Statement Date / Period**: <Date_or_Period>  
 **Generated At**: <Timestamp_UTC>  
-**FX Rate Assumed**: 1 CAD = <CAD_TO_USD_Rate> USD (1 USD = <USD_TO_CAD_Rate> CAD)  
+**Reporting Currency / FX Rates**: <CCY>; <CCY_1> = <Rate_1> <CCY>, ... (source / as-of)  
 **Deliverable Artifacts**: [`<output_data>.csv`](<output_data>.csv)  
 
 ---
