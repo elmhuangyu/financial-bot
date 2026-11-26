@@ -56,7 +56,7 @@ Always use `pnpm` (never `npm` or `yarn`).
      ```
    - Major/latest updates (review breaking changes first for `vue`, `vite`,
      `hono`, `@hono/node-server`, `typescript`, `tailwindcss`, `daisyui`,
-     `chart.js`, `vue-chartjs`, `mermaid`, `katex`, `oxlint`, `oxfmt`, etc.):
+     `chart.js`, `vue-chartjs`, `pele`, `katex`, `oxlint`, `oxfmt`, etc.):
      ```bash
      pnpm --prefix web update --latest <pkg>
      ```

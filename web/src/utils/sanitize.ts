@@ -1,8 +1,8 @@
 import DOMPurify from "dompurify";
 
 /**
- * Sanitize an SVG string (e.g. Mermaid output) before inserting it with innerHTML/v-html.
- * Keeps SVG + filters, the inline <style> Mermaid emits, and foreignObject HTML labels;
+ * Sanitize an SVG string (e.g. Pele diagram output) before inserting it with innerHTML/v-html.
+ * Keeps SVG + filters, inline styles, and foreignObject math/HTML labels;
  * strips scripts, event handlers and javascript: URLs.
  */
 export function sanitizeSvg(svg: string): string {

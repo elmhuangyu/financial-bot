@@ -4,15 +4,12 @@ import { marked } from "marked";
 import katex from "katex";
 import markedKatex from "marked-katex-extension";
 import DOMPurify from "dompurify";
-import type { Mermaid } from "mermaid";
 import "katex/dist/katex.min.css";
 import type { A2UIMarkdownWidget } from "../../types/a2ui";
-import { useTheme } from "../../composables/useTheme";
 import { maskSensitiveHtml, maskSensitiveText, usePrivacy } from "../../composables/usePrivacy";
 import { runApiUrl } from "../../composables/useRuns";
-import { configureMermaidForTheme } from "../../utils/mermaidTheme";
 import { sanitizeSvg } from "../../utils/sanitize";
-import MermaidModal from "./MermaidModal.vue";
+import DiagramModal from "./DiagramModal.vue";
 import { FileText, Copy, Check } from "lucide-vue-next";
 
 const props = defineProps<{
@@ -20,14 +17,13 @@ const props = defineProps<{
   runId: string;
 }>();
 
-const { currentTheme } = useTheme();
 const { isPrivacyMode } = usePrivacy();
 
-// Mermaid is large; load it only when a document actually contains a diagram.
-let mermaidPromise: Promise<Mermaid> | null = null;
-function loadMermaid(): Promise<Mermaid> {
-  mermaidPromise ??= import("mermaid").then((m) => m.default);
-  return mermaidPromise;
+type PeleRender = typeof import("pele").render;
+let peleRenderPromise: Promise<PeleRender> | null = null;
+function loadPeleRender(): Promise<PeleRender> {
+  peleRenderPromise ??= import("pele").then((m) => m.render);
+  return peleRenderPromise;
 }
 
 const rawContent = ref<string>("");
@@ -36,12 +32,11 @@ const isLoading = ref<boolean>(false);
 const copied = ref<boolean>(false);
 const markdownContainer = ref<HTMLElement | null>(null);
 
-// Mermaid zoom modal state
+// Diagram zoom modal state
 const isModalOpen = ref<boolean>(false);
 const activeSvgHtml = ref<string>("");
 let activeContainerEl: HTMLElement | null = null;
 
-let themeObserver: MutationObserver | null = null;
 let loadController: AbortController | null = null;
 
 function escapeHtml(str: string): string {
@@ -53,14 +48,7 @@ function escapeHtml(str: string): string {
     .replace(/'/g, "&#039;");
 }
 
-function sanitizeMermaidCode(code: string): string {
-  let cleaned = code.trim();
-  // Standardize legacy 'graph TD/LR' to 'flowchart TD/LR' for Mermaid v11 engine consistency
-  cleaned = cleaned.replace(/^graph\s+([A-Za-z]+)/i, "flowchart $1");
-  return cleaned;
-}
-
-// Configure custom renderer for Marked to reliably isolate Mermaid blocks and Math blocks
+// Configure custom renderer for Marked to isolate Mermaid diagram blocks and Math blocks
 const renderer = new marked.Renderer();
 renderer.code = function (token: any, langParam?: string) {
   const text = typeof token === "string" ? token : token?.text || "";
@@ -70,11 +58,11 @@ renderer.code = function (token: any, langParam?: string) {
 
   if (lang === "mermaid" || lang.startsWith("mermaid")) {
     const safeCode = encodeURIComponent(text.trim());
-    return `<div class="mermaid-block-wrapper relative group my-8">
-      <div class="mermaid-container not-prose p-4 rounded-2xl bg-base-300/60 border border-base-300 flex justify-center overflow-x-auto cursor-zoom-in transition-colors hover:border-primary/40" data-mermaid-code="${safeCode}" title="Click to zoom and pan diagram"></div>
+    return `<div class="diagram-block-wrapper relative group my-8">
+      <div class="diagram-container not-prose p-4 rounded-2xl bg-base-300/60 border border-base-300 flex justify-center overflow-x-auto cursor-zoom-in transition-colors hover:border-primary/40" data-diagram-code="${safeCode}" title="Click to zoom and pan diagram"></div>
       <button
         type="button"
-        class="mermaid-zoom-btn absolute top-3 right-3 btn btn-xs sm:btn-sm btn-neutral/90 hover:btn-primary backdrop-blur-md shadow-md border border-base-content/10 gap-1.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all duration-200 z-10 text-base-content hover:text-primary-content"
+        class="diagram-zoom-btn absolute top-3 right-3 btn btn-xs sm:btn-sm btn-neutral/90 hover:btn-primary backdrop-blur-md shadow-md border border-base-content/10 gap-1.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all duration-200 z-10 text-base-content hover:text-primary-content"
         title="Expand & Pan Diagram"
       >
         <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>
@@ -105,54 +93,31 @@ marked.use(
 );
 marked.use({ renderer });
 
-async function renderMermaidDiagrams() {
+async function renderDiagrams() {
   if (!markdownContainer.value) return;
 
-  // Wait for document fonts to load completely before measuring SVG text bounding boxes
   if (document.fonts) {
     await document.fonts.ready;
   }
 
-  const containers = markdownContainer.value.querySelectorAll<HTMLElement>(".mermaid-container");
+  const containers = markdownContainer.value.querySelectorAll<HTMLElement>(".diagram-container");
   if (containers.length === 0) return;
 
-  const mermaid = await loadMermaid();
-  // Dynamically re-configure mermaid with active DaisyUI theme colors
-  configureMermaidForTheme(mermaid);
+  const renderPele = await loadPeleRender();
 
-  for (let i = 0; i < containers.length; i++) {
-    const el = containers[i];
-    const rawCode = decodeURIComponent(el.getAttribute("data-mermaid-code") || "");
-    if (rawCode) {
-      const code = sanitizeMermaidCode(rawCode);
-      const svgId = `mermaid-svg-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 7)}`;
-      try {
-        const { svg } = await mermaid.render(svgId, code);
-        el.innerHTML = sanitizeSvg(svg);
-        if (isPrivacyMode.value) maskTextNodes(el);
-
-        // Post-render safety: expand any foreignObject bounds if present
-        const svgEl = el.querySelector("svg");
-        if (svgEl) {
-          const foreignObjects = svgEl.querySelectorAll("foreignObject");
-          foreignObjects.forEach((fo) => {
-            const h = parseFloat(fo.getAttribute("height") || "0");
-            if (h > 0) {
-              fo.setAttribute("height", `${h + 16}`);
-            }
-          });
-        }
-      } catch (mErr) {
-        console.warn("Mermaid render error:", mErr);
-        // Clean up any stray error element inserted into the DOM by Mermaid
-        const stray = document.getElementById(svgId) || document.getElementById(`d${svgId}`);
-        stray?.remove();
-        el.innerHTML = `<pre class="text-xs font-mono text-rose-400 bg-base-300 p-4 rounded-xl overflow-x-auto">${escapeHtml(isPrivacyMode.value ? maskSensitiveText(code) : code)}</pre>`;
-      }
+  for (const el of containers) {
+    const code = decodeURIComponent(el.getAttribute("data-diagram-code") || "");
+    if (!code) continue;
+    try {
+      const { svg } = renderPele(code);
+      el.innerHTML = sanitizeSvg(svg);
+      if (isPrivacyMode.value) maskTextNodes(el);
+    } catch (err) {
+      console.warn("Pele render error:", err);
+      el.innerHTML = `<pre class="text-xs font-mono text-rose-400 bg-base-300 p-4 rounded-xl overflow-x-auto">${escapeHtml(isPrivacyMode.value ? maskSensitiveText(code) : code)}</pre>`;
     }
   }
 
-  // Update active SVG modal if open
   if (isModalOpen.value && activeContainerEl) {
     const activeSvg = activeContainerEl.querySelector("svg");
     if (activeSvg) {
@@ -174,19 +139,19 @@ function handleMarkdownClick(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
   if (!target) return;
 
-  const zoomBtn = target.closest<HTMLElement>(".mermaid-zoom-btn");
+  const zoomBtn = target.closest<HTMLElement>(".diagram-zoom-btn");
   if (zoomBtn) {
     e.preventDefault();
     e.stopPropagation();
-    const wrapper = zoomBtn.closest<HTMLElement>(".mermaid-block-wrapper");
-    const container = wrapper?.querySelector<HTMLElement>(".mermaid-container");
+    const wrapper = zoomBtn.closest<HTMLElement>(".diagram-block-wrapper");
+    const container = wrapper?.querySelector<HTMLElement>(".diagram-container");
     if (container) {
       openModalForContainer(container);
     }
     return;
   }
 
-  const container = target.closest<HTMLElement>(".mermaid-container");
+  const container = target.closest<HTMLElement>(".diagram-container");
   if (container && !target.closest("a, button, input, textarea, select")) {
     openModalForContainer(container);
   }
@@ -199,13 +164,13 @@ function maskTextNodes(root: Node) {
   }
 }
 
-async function renderHtmlAndMermaid() {
+async function renderMarkdown() {
   let html = marked.parse(rawContent.value) as string;
   if (isPrivacyMode.value) html = maskSensitiveHtml(html);
   // Sanitize last so nothing after it can reintroduce markup.
   renderedHtml.value = DOMPurify.sanitize(html);
   await nextTick();
-  await renderMermaidDiagrams();
+  await renderDiagrams();
 }
 
 async function loadMarkdownContent() {
@@ -213,7 +178,7 @@ async function loadMarkdownContent() {
     loadController?.abort();
     rawContent.value = props.widget.content;
     isLoading.value = false;
-    await renderHtmlAndMermaid();
+    await renderMarkdown();
     return;
   }
 
@@ -241,7 +206,7 @@ async function loadMarkdownContent() {
       }
     }
     if (ctrl.signal.aborted) return;
-    await renderHtmlAndMermaid();
+    await renderMarkdown();
   }
 }
 
@@ -256,29 +221,10 @@ function copyContent() {
 
 onMounted(() => {
   loadMarkdownContent();
-
-  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
-    themeObserver = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (m.type === "attributes" && m.attributeName === "data-theme") {
-          renderMermaidDiagrams();
-          break;
-        }
-      }
-    });
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-  }
 });
 
 onBeforeUnmount(() => {
   loadController?.abort();
-  if (themeObserver) {
-    themeObserver.disconnect();
-    themeObserver = null;
-  }
 });
 
 watch(
@@ -290,12 +236,7 @@ watch(
 );
 
 watch(isPrivacyMode, () => {
-  renderHtmlAndMermaid();
-});
-
-watch(currentTheme, async () => {
-  await nextTick();
-  await renderMermaidDiagrams();
+  renderMarkdown();
 });
 </script>
 
@@ -328,11 +269,11 @@ watch(currentTheme, async () => {
       v-html="renderedHtml"
     ></div>
 
-    <!-- Mermaid Pan & Zoom Lightbox Modal -->
-    <MermaidModal
+    <!-- Diagram Pan & Zoom Lightbox Modal -->
+    <DiagramModal
       :is-open="isModalOpen"
       :svg-html="activeSvgHtml"
-      :title="widget.title || 'Mermaid Diagram'"
+      :title="widget.title || 'Diagram Preview'"
       @close="isModalOpen = false"
     />
   </div>

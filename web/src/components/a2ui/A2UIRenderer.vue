@@ -5,7 +5,7 @@ import A2UIKpiGrid from "./A2UIKpiGrid.vue";
 import A2UIChart from "./A2UIChart.vue";
 import A2UIDataTable from "./A2UIDataTable.vue";
 import A2UIHoldingsTable from "./A2UIHoldingsTable.vue";
-// Markdown pulls in marked/KaTeX (and lazily Mermaid); load it on demand.
+// Markdown pulls in marked/KaTeX (and lazily Pele); load it on demand.
 const A2UIMarkdown = defineAsyncComponent(() => import("./A2UIMarkdown.vue"));
 import A2UIKeyValList from "./A2UIKeyValList.vue";
 import {

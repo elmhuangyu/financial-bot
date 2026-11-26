@@ -290,7 +290,7 @@ watch(
             </div>
             <div>
               <h3 class="font-bold text-xs sm:text-sm text-base-content leading-tight">
-                {{ title || "Mermaid Diagram Preview" }}
+                {{ title || "Diagram Preview" }}
               </h3>
               <p class="text-[10px] sm:text-xs text-base-content/60 hidden sm:block">
                 Interactive Pan & Zoom View
@@ -357,7 +357,7 @@ watch(
         <!-- Interactive Diagram Canvas Area -->
         <div
           ref="canvasRef"
-          class="flex-1 w-full h-full relative overflow-hidden flex items-center justify-center cursor-grab active:cursor-grabbing mermaid-modal-canvas"
+          class="flex-1 w-full h-full relative overflow-hidden flex items-center justify-center cursor-grab active:cursor-grabbing diagram-modal-canvas"
           @mousedown="handleMouseDown"
           @wheel.passive="false"
           @wheel="handleWheel"
@@ -371,7 +371,7 @@ watch(
           <!-- Transformed SVG wrapper -->
           <div
             ref="transformRef"
-            class="mermaid-modal-transform select-none flex items-center justify-center p-8 pointer-events-none"
+            class="diagram-modal-transform select-none flex items-center justify-center p-8 pointer-events-none"
             :style="{
               transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
               transformOrigin: 'center center',
