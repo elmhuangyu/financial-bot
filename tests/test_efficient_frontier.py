@@ -4,13 +4,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.core.efficient_frontier import EfficientFrontierEngine
+from src.core.efficient_frontier import EfficientFrontierEngine, OptimizationError
 
 
 @pytest.fixture
 def sample_returns_df():
   # Deterministic synthetic daily returns for 3 assets
-  np.random.seed(42)
+  rng = np.random.default_rng(42)
   dates = pd.date_range("2021-01-01", periods=500, freq="B")
   means = [0.0004, 0.0007, 0.0010]  # ~10%, ~17.6%, ~25.2% annualized
   cov = [
@@ -18,7 +18,7 @@ def sample_returns_df():
     [0.00003, 0.0002, 0.00004],
     [0.00001, 0.00004, 0.0004],
   ]
-  data = np.random.multivariate_normal(means, cov, size=500)
+  data = rng.multivariate_normal(means, cov, size=500)
   return pd.DataFrame(data, index=dates, columns=["EQ_US", "EQ_INTL", "CRYPTO"])
 
 
@@ -169,8 +169,93 @@ def test_weight_bounds_enforcement(custom_market_data):
     custom_asset_volatilities=vols,
     custom_correlation_matrix=corr_df,
     weight_bounds=(0.0, 0.35),
+    risk_free_rate=0.035,
   )
   max_sr = engine.optimize_max_sharpe()
+  assert max_sr.converged
   for w in max_sr.weights.values():
-    assert w <= 0.35 + 1e-4
-    assert w >= 0.0 - 1e-4
+    assert w <= 0.35 + 1e-8
+    assert w >= 0.0 - 1e-8
+  assert sum(max_sr.weights.values()) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_risk_free_rate_is_required(custom_market_data):
+  returns, vols, corr_df = custom_market_data
+  with pytest.raises(TypeError):
+    EfficientFrontierEngine(  # type: ignore[call-arg]
+      custom_asset_returns=returns,
+      custom_asset_volatilities=vols,
+      custom_correlation_matrix=corr_df,
+    )
+
+
+def _short_engine(bounds):
+  # GMV of this pair is unconstrained at w_B ~ -0.571 (shorting B), so a -0.3 floor must bind.
+  cov = pd.DataFrame(
+    [[0.01, 0.9 * 0.1 * 0.2], [0.9 * 0.1 * 0.2, 0.04]], index=["A", "B"], columns=["A", "B"]
+  )
+  return EfficientFrontierEngine(
+    custom_asset_returns={"A": 0.05, "B": 0.08},
+    custom_covariance_matrix=cov,
+    risk_free_rate=0.02,
+    weight_bounds=bounds,
+  )
+
+
+def test_custom_bounds_with_negative_lower_bound_respected():
+  engine = _short_engine({"A": (-0.3, 1.5), "B": (-0.3, 1.5)})
+  gmv = engine.optimize_min_variance()
+  assert gmv.weights["B"] == pytest.approx(-0.3, abs=1e-6)
+  assert gmv.weights["A"] == pytest.approx(1.3, abs=1e-6)
+  assert sum(gmv.weights.values()) == pytest.approx(1.0, abs=1e-8)
+  # Vols are derived from the covariance diagonal (no separate vol input needed).
+  assert engine.ann_vol_arr == pytest.approx([0.1, 0.2])
+  assert engine.corr_matrix.loc["A", "B"] == pytest.approx(0.9)
+
+
+def test_unconstrained_short_gmv_matches_closed_form():
+  engine = _short_engine((-2.0, 2.0))
+  gmv = engine.optimize_min_variance()
+  expected_b = (0.01 - 0.018) / (0.01 + 0.04 - 2 * 0.018)
+  assert gmv.weights["B"] == pytest.approx(expected_b, abs=1e-4)
+
+
+def test_infeasible_bounds_report_convergence_failure(custom_market_data):
+  returns, vols, corr_df = custom_market_data
+  # 4 assets capped at 20% each cannot sum to 100%.
+  engine = EfficientFrontierEngine(
+    custom_asset_returns=returns,
+    custom_asset_volatilities=vols,
+    custom_correlation_matrix=corr_df,
+    risk_free_rate=0.035,
+    weight_bounds=(0.0, 0.2),
+  )
+  with pytest.raises(OptimizationError, match="no optimizer start converged"):
+    engine.optimize_min_variance()
+  with pytest.raises(OptimizationError):
+    engine.optimize_max_sharpe()
+  assert engine.optimize_target_return(0.10) is None
+
+
+def test_invalid_bounds_rejected(custom_market_data):
+  returns, vols, _corr_df = custom_market_data
+  with pytest.raises(ValueError, match="lower"):
+    EfficientFrontierEngine(
+      custom_asset_returns=returns,
+      custom_asset_volatilities=vols,
+      risk_free_rate=0.035,
+      weight_bounds=(0.5, 0.1),
+    )
+
+
+def test_random_portfolios_reproducible(custom_market_data):
+  returns, vols, corr_df = custom_market_data
+  engine = EfficientFrontierEngine(
+    custom_asset_returns=returns,
+    custom_asset_volatilities=vols,
+    custom_correlation_matrix=corr_df,
+    risk_free_rate=0.035,
+  )
+  r1 = engine.calculate_efficient_frontier(num_points=3, include_random_portfolios=50, seed=7)
+  r2 = engine.calculate_efficient_frontier(num_points=3, include_random_portfolios=50, seed=7)
+  pd.testing.assert_frame_equal(r1.random_portfolios, r2.random_portfolios)

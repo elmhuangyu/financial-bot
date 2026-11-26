@@ -1,10 +1,21 @@
 """Markowitz Efficient Frontier & Mean-Variance Optimization Engine."""
 
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
+from scipy.optimize import OptimizeResult, minimize
+
+logger = logging.getLogger(__name__)
+
+# Post-solve tolerance: SLSQP may overshoot bounds by numerical noise only.
+_BOUND_NOISE_TOL = 1e-8
+
+
+class OptimizationError(RuntimeError):
+  """Raised when no optimizer start converged (e.g. infeasible bounds/constraints)."""
 
 
 @dataclass
@@ -15,6 +26,8 @@ class PortfolioStats:
   volatility: float
   sharpe_ratio: float
   weights: dict[str, float]
+  converged: bool = True
+  status_message: str = ""
 
 
 @dataclass
@@ -44,6 +57,8 @@ class EfficientFrontierResult:
   capital_allocation_line: list[dict[str, float]] = field(default_factory=list)
   efficiency_gap: dict[str, float] = field(default_factory=dict)
   random_portfolios: pd.DataFrame | None = None
+  # Number of requested frontier grid points for which the optimizer did not converge.
+  failed_frontier_points: int = 0
 
 
 class EfficientFrontierEngine:
@@ -55,7 +70,7 @@ class EfficientFrontierEngine:
   - Target Return minimum-variance optimization
   - Target Volatility maximum-return optimization
   - Full Efficient Frontier curve tracing
-  - Custom upper/lower weight bounds per asset
+  - Custom upper/lower weight bounds per asset (negative lower bounds allow shorting)
   - Efficiency gap benchmarking against current allocations
   """
 
@@ -67,51 +82,66 @@ class EfficientFrontierEngine:
     custom_asset_volatilities: dict[str, float] | None = None,
     custom_correlation_matrix: pd.DataFrame | None = None,
     custom_covariance_matrix: pd.DataFrame | None = None,
-    risk_free_rate: float = 0.035,
+    *,
+    risk_free_rate: float,
     periods_per_year: int = 252,
     weight_bounds: tuple[float, float] | dict[str, tuple[float, float]] = (0.0, 1.0),
   ):
     """Initialize EfficientFrontierEngine.
 
     :param assets: List of ticker / asset identifiers
-    :param returns_df: Historical daily or periodic returns DataFrame
+    :param returns_df: Historical periodic simple returns DataFrame
     :param custom_asset_returns: Explicit annualized expected returns per asset
-    :param custom_asset_volatilities: Explicit annualized volatilities per asset
+    :param custom_asset_volatilities: Explicit annualized volatilities per asset (not needed when
+      ``custom_covariance_matrix`` is given: volatilities are then its diagonal's square root)
     :param custom_correlation_matrix: Explicit empirical correlation matrix
     :param custom_covariance_matrix: Optional explicit annualized covariance matrix
-    :param risk_free_rate: Annualized risk-free rate for Sharpe ratio calculation (e.g. 0.035 for 3.5%)
-    :param periods_per_year: Periods per year (default 252)
-    :param weight_bounds: Default (min_weight, max_weight) for all assets or dict mapping asset -> (min, max)
+    :param risk_free_rate: Required annualized risk-free rate for Sharpe ratios (keyword-only;
+      source the current rate, there is no default)
+    :param periods_per_year: Periods per year of ``returns_df`` (default 252)
+    :param weight_bounds: Default (min_weight, max_weight) for all assets or dict asset -> (min, max)
     """
     self.risk_free_rate = float(risk_free_rate)
     self.periods_per_year = periods_per_year
 
-    if custom_asset_returns is not None and custom_asset_volatilities is not None:
+    if custom_asset_returns is not None and custom_covariance_matrix is not None:
+      self.assets = list(custom_asset_returns.keys()) if assets is None else list(assets)
+      self.ann_returns_arr = np.array([custom_asset_returns[a] for a in self.assets], dtype=float)
+      self.ann_cov_matrix = custom_covariance_matrix.loc[self.assets, self.assets].to_numpy(
+        dtype=float
+      )
+      diag = np.diag(self.ann_cov_matrix)
+      if np.any(diag < 0):
+        raise ValueError("Covariance matrix has negative variances on its diagonal.")
+      self.ann_vol_arr = np.sqrt(diag)
+      if custom_asset_volatilities is not None:
+        given = np.array([custom_asset_volatilities[a] for a in self.assets], dtype=float)
+        if not np.allclose(given, self.ann_vol_arr, rtol=1e-6, atol=1e-9):
+          logger.warning(
+            "custom_asset_volatilities disagree with the covariance diagonal; using the diagonal"
+          )
+      vol_outer = np.outer(self.ann_vol_arr, self.ann_vol_arr)
+      with np.errstate(divide="ignore", invalid="ignore"):
+        corr_vals = np.where(vol_outer > 0, self.ann_cov_matrix / vol_outer, 0.0)
+      corr_vals = np.clip(corr_vals, -1.0, 1.0)
+      np.fill_diagonal(corr_vals, 1.0)
+      self.corr_matrix = pd.DataFrame(corr_vals, index=self.assets, columns=self.assets)
+
+    elif custom_asset_returns is not None and custom_asset_volatilities is not None:
       self.assets = list(custom_asset_returns.keys()) if assets is None else list(assets)
       self.ann_returns_arr = np.array([custom_asset_returns[a] for a in self.assets], dtype=float)
       self.ann_vol_arr = np.array([custom_asset_volatilities[a] for a in self.assets], dtype=float)
 
-      if custom_covariance_matrix is not None:
-        self.ann_cov_matrix = custom_covariance_matrix.loc[self.assets, self.assets].values
-        # Compute correlation from cov
-        vol_outer = np.outer(self.ann_vol_arr, self.ann_vol_arr)
-        corr_vals = np.clip(self.ann_cov_matrix / (vol_outer + 1e-12), -1.0, 1.0)
-        np.fill_diagonal(corr_vals, 1.0)
-        self.corr_matrix = pd.DataFrame(corr_vals, index=self.assets, columns=self.assets)
-      elif custom_correlation_matrix is not None:
+      if custom_correlation_matrix is not None:
         self.corr_matrix = custom_correlation_matrix.loc[self.assets, self.assets]
-        vol_outer = np.outer(self.ann_vol_arr, self.ann_vol_arr)
-        self.ann_cov_matrix = vol_outer * self.corr_matrix.values
       elif returns_df is not None:
         self.corr_matrix = returns_df[self.assets].dropna().corr()
-        vol_outer = np.outer(self.ann_vol_arr, self.ann_vol_arr)
-        self.ann_cov_matrix = vol_outer * self.corr_matrix.values
       else:
         self.corr_matrix = pd.DataFrame(
           np.eye(len(self.assets)), index=self.assets, columns=self.assets
         )
-        vol_outer = np.outer(self.ann_vol_arr, self.ann_vol_arr)
-        self.ann_cov_matrix = vol_outer * self.corr_matrix.values
+      vol_outer = np.outer(self.ann_vol_arr, self.ann_vol_arr)
+      self.ann_cov_matrix = vol_outer * self.corr_matrix.to_numpy(dtype=float)
 
     elif returns_df is not None:
       self.assets = list(returns_df.columns) if assets is None else list(assets)
@@ -125,7 +155,8 @@ class EfficientFrontierEngine:
       self.corr_matrix = clean_returns.corr()
     else:
       raise ValueError(
-        "Must provide either returns_df or (custom_asset_returns and custom_asset_volatilities)."
+        "Must provide returns_df, or custom_asset_returns with custom_covariance_matrix or "
+        "custom_asset_volatilities."
       )
 
     self.num_assets = len(self.assets)
@@ -134,9 +165,15 @@ class EfficientFrontierEngine:
 
     # Configure bounds per asset
     if isinstance(weight_bounds, dict):
-      self.bounds = [weight_bounds.get(a, (0.0, 1.0)) for a in self.assets]
+      raw_bounds = [weight_bounds.get(a, (0.0, 1.0)) for a in self.assets]
     else:
-      self.bounds = [weight_bounds for _ in range(self.num_assets)]
+      raw_bounds = [weight_bounds for _ in range(self.num_assets)]
+    self.bounds = [(float(lo), float(hi)) for lo, hi in raw_bounds]
+    for a, (lo, hi) in zip(self.assets, self.bounds, strict=True):
+      if lo > hi:
+        raise ValueError(f"Invalid weight bounds for {a}: lower {lo} > upper {hi}")
+    self._lb = np.array([b[0] for b in self.bounds])
+    self._ub = np.array([b[1] for b in self.bounds])
 
     self.cov_df = pd.DataFrame(self.ann_cov_matrix, index=self.assets, columns=self.assets)
 
@@ -146,7 +183,7 @@ class EfficientFrontierEngine:
 
   def portfolio_volatility(self, weights: np.ndarray) -> float:
     """Calculate annualized portfolio volatility."""
-    var = float(np.dot(weights.T, np.dot(self.ann_cov_matrix, weights)))
+    var = float(weights @ self.ann_cov_matrix @ weights)
     return float(np.sqrt(max(var, 0.0)))
 
   def portfolio_sharpe(self, weights: np.ndarray) -> float:
@@ -162,223 +199,137 @@ class EfficientFrontierEngine:
     total_w = np.sum(weights_arr)
     if not np.isclose(total_w, 1.0, atol=1e-3) and total_w > 0:
       weights_arr = weights_arr / total_w
-    ret = self.portfolio_return(weights_arr)
-    vol = self.portfolio_volatility(weights_arr)
-    sr = (ret - self.risk_free_rate) / vol if vol > 1e-8 else 0.0
-    normalized_dict = {a: float(w) for a, w in zip(self.assets, weights_arr, strict=False)}
-    return PortfolioStats(
-      expected_return=ret,
-      volatility=vol,
-      sharpe_ratio=sr,
-      weights=normalized_dict,
-    )
+    return self._stats(weights_arr)
+
+  # ----------------------------------------------------------------------------------------------
+  # Optimizer plumbing
+  # ----------------------------------------------------------------------------------------------
 
   def _get_initial_guesses(self) -> list[np.ndarray]:
-    """Generate diverse initial guesses to ensure global convergence."""
-    guesses = []
-    # 1. Equal weight
-    guesses.append(np.ones(self.num_assets) / self.num_assets)
-    # 2. Inverse volatility
+    """Generate diverse initial guesses (projected into the bounds) for global convergence."""
+    guesses = [np.ones(self.num_assets) / self.num_assets]
     inv_vol = 1.0 / (self.ann_vol_arr + 1e-8)
     guesses.append(inv_vol / np.sum(inv_vol))
-    # 3. Concentrated single assets
     for i in range(self.num_assets):
       w = np.zeros(self.num_assets)
       w[i] = 1.0
       guesses.append(w)
-    return guesses
+    return [np.clip(g, self._lb, self._ub) for g in guesses]
+
+  def _finalize_weights(self, w: np.ndarray) -> np.ndarray:
+    """Clip only numerical noise back onto the user's own bounds; never renormalize."""
+    overshoot = np.maximum(self._lb - w, 0.0) + np.maximum(w - self._ub, 0.0)
+    if np.any(overshoot > 1e-6):
+      logger.warning("Optimizer weights exceed bounds by up to %.2e", float(overshoot.max()))
+    return np.where(overshoot <= _BOUND_NOISE_TOL, np.clip(w, self._lb, self._ub), w)
+
+  def _solve(
+    self,
+    objective: Callable[[np.ndarray], float],
+    constraints: list[dict],
+    label: str,
+  ) -> tuple[OptimizeResult | None, str]:
+    """Multi-start SLSQP minimization. Returns (best successful result or None, status)."""
+    best_res: OptimizeResult | None = None
+    failures: list[str] = []
+    for x0 in self._get_initial_guesses():
+      res = minimize(
+        objective,
+        x0=x0,
+        method="SLSQP",
+        bounds=self.bounds,
+        constraints=constraints,
+        options={"ftol": 1e-12, "maxiter": 1000},
+      )
+      if res.success:
+        if best_res is None or res.fun < best_res.fun:
+          best_res = res
+      else:
+        failures.append(str(res.message))
+    if best_res is None:
+      return None, f"{label}: no optimizer start converged ({'; '.join(sorted(set(failures)))})"
+    return best_res, str(best_res.message)
+
+  def _stats(self, w: np.ndarray, message: str = "") -> PortfolioStats:
+    ret = self.portfolio_return(w)
+    vol = self.portfolio_volatility(w)
+    sr = (ret - self.risk_free_rate) / vol if vol > 1e-8 else 0.0
+    return PortfolioStats(
+      expected_return=ret,
+      volatility=vol,
+      sharpe_ratio=sr,
+      weights={a: float(x) for a, x in zip(self.assets, w, strict=True)},
+      converged=True,
+      status_message=message,
+    )
+
+  @staticmethod
+  def _budget_constraint() -> dict:
+    return {"type": "eq", "fun": lambda w: np.sum(w) - 1.0}
+
+  def _variance(self, w: np.ndarray) -> float:
+    return float(w @ self.ann_cov_matrix @ w)
+
+  # ----------------------------------------------------------------------------------------------
+  # Optimizations
+  # ----------------------------------------------------------------------------------------------
 
   def optimize_min_variance(self) -> PortfolioStats:
-    """Find the Global Minimum Variance (GMV) portfolio."""
+    """Find the Global Minimum Variance (GMV) portfolio.
 
-    def objective(w: np.ndarray) -> float:
-      return np.dot(w.T, np.dot(self.ann_cov_matrix, w))
-
-    constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
-
-    best_res = None
-    best_val = float("inf")
-
-    for x0 in self._get_initial_guesses():
-      res = minimize(
-        objective,
-        x0=x0,
-        method="SLSQP",
-        bounds=self.bounds,
-        constraints=constraints,
-        options={"ftol": 1e-12, "maxiter": 1000},
-      )
-      if res.success and res.fun < best_val:
-        best_val = res.fun
-        best_res = res
-
-    if best_res is None or not best_res.success:
-      x0 = np.ones(self.num_assets) / self.num_assets
-      best_res = minimize(
-        objective, x0=x0, method="SLSQP", bounds=self.bounds, constraints=constraints
-      )
-
-    w_opt = best_res.x
-    w_opt = np.clip(w_opt, 0.0, 1.0)
-    w_opt = w_opt / np.sum(w_opt)
-
-    ret = self.portfolio_return(w_opt)
-    vol = self.portfolio_volatility(w_opt)
-    sr = (ret - self.risk_free_rate) / vol if vol > 1e-8 else 0.0
-    w_dict = {a: float(w) for a, w in zip(self.assets, w_opt, strict=False)}
-
-    return PortfolioStats(
-      expected_return=ret,
-      volatility=vol,
-      sharpe_ratio=sr,
-      weights=w_dict,
-    )
+    Raises OptimizationError if no start converged (e.g. infeasible bounds).
+    """
+    res, msg = self._solve(self._variance, [self._budget_constraint()], "min-variance")
+    if res is None:
+      logger.warning(msg)
+      raise OptimizationError(msg)
+    return self._stats(self._finalize_weights(res.x), msg)
 
   def optimize_max_sharpe(self) -> PortfolioStats:
-    """Find the Maximum Sharpe Ratio (Tangency) portfolio."""
+    """Find the Maximum Sharpe Ratio (Tangency) portfolio.
+
+    Raises OptimizationError if no start converged (e.g. infeasible bounds).
+    """
 
     def objective(w: np.ndarray) -> float:
-      vol = np.sqrt(np.dot(w.T, np.dot(self.ann_cov_matrix, w)))
+      vol = np.sqrt(max(self._variance(w), 0.0))
       if vol <= 1e-8:
         return 0.0
-      ret = np.dot(w, self.ann_returns_arr)
-      # Negative Sharpe for minimization
-      return -(ret - self.risk_free_rate) / vol
+      return -(float(w @ self.ann_returns_arr) - self.risk_free_rate) / vol
 
-    constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
-
-    best_res = None
-    best_sr = -float("inf")
-
-    for x0 in self._get_initial_guesses():
-      res = minimize(
-        objective,
-        x0=x0,
-        method="SLSQP",
-        bounds=self.bounds,
-        constraints=constraints,
-        options={"ftol": 1e-12, "maxiter": 1000},
-      )
-      if res.success and -res.fun > best_sr:
-        best_sr = -res.fun
-        best_res = res
-
-    if best_res is None or not best_res.success:
-      x0 = np.ones(self.num_assets) / self.num_assets
-      best_res = minimize(
-        objective, x0=x0, method="SLSQP", bounds=self.bounds, constraints=constraints
-      )
-
-    w_opt = best_res.x
-    w_opt = np.clip(w_opt, 0.0, 1.0)
-    w_opt = w_opt / np.sum(w_opt)
-
-    ret = self.portfolio_return(w_opt)
-    vol = self.portfolio_volatility(w_opt)
-    sr = (ret - self.risk_free_rate) / vol if vol > 1e-8 else 0.0
-    w_dict = {a: float(w) for a, w in zip(self.assets, w_opt, strict=False)}
-
-    return PortfolioStats(
-      expected_return=ret,
-      volatility=vol,
-      sharpe_ratio=sr,
-      weights=w_dict,
-    )
+    res, msg = self._solve(objective, [self._budget_constraint()], "max-sharpe")
+    if res is None:
+      logger.warning(msg)
+      raise OptimizationError(msg)
+    return self._stats(self._finalize_weights(res.x), msg)
 
   def optimize_target_return(self, target_return: float) -> PortfolioStats | None:
-    """Find minimum variance portfolio that achieves a given target return."""
-
-    def objective(w: np.ndarray) -> float:
-      return np.dot(w.T, np.dot(self.ann_cov_matrix, w))
-
+    """Minimum variance portfolio achieving a target return (None if infeasible / no convergence)."""
     constraints = [
-      {"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
+      self._budget_constraint(),
       {"type": "eq", "fun": lambda w: np.dot(w, self.ann_returns_arr) - target_return},
     ]
-
-    best_res = None
-    best_val = float("inf")
-
-    for x0 in self._get_initial_guesses():
-      res = minimize(
-        objective,
-        x0=x0,
-        method="SLSQP",
-        bounds=self.bounds,
-        constraints=constraints,
-        options={"ftol": 1e-12, "maxiter": 1000},
-      )
-      if res.success and res.fun < best_val:
-        best_val = res.fun
-        best_res = res
-
-    if best_res is None or not best_res.success:
+    res, msg = self._solve(self._variance, constraints, f"target-return {target_return:.6f}")
+    if res is None:
+      logger.warning(msg)
       return None
-
-    w_opt = best_res.x
-    w_opt = np.clip(w_opt, 0.0, 1.0)
-    w_opt = w_opt / np.sum(w_opt)
-
-    ret = self.portfolio_return(w_opt)
-    vol = self.portfolio_volatility(w_opt)
-    sr = (ret - self.risk_free_rate) / vol if vol > 1e-8 else 0.0
-    w_dict = {a: float(w) for a, w in zip(self.assets, w_opt, strict=False)}
-
-    return PortfolioStats(
-      expected_return=ret,
-      volatility=vol,
-      sharpe_ratio=sr,
-      weights=w_dict,
-    )
+    return self._stats(self._finalize_weights(res.x), msg)
 
   def optimize_target_volatility(self, target_volatility: float) -> PortfolioStats | None:
-    """Find maximum expected return portfolio subject to a target volatility ceiling."""
+    """Max expected return subject to a volatility ceiling (None if infeasible / no convergence)."""
 
     def objective(w: np.ndarray) -> float:
       return -float(np.dot(w, self.ann_returns_arr))
 
     constraints = [
-      {"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
-      {
-        "type": "ineq",
-        "fun": lambda w: target_volatility**2 - float(np.dot(w.T, np.dot(self.ann_cov_matrix, w))),
-      },
+      self._budget_constraint(),
+      {"type": "ineq", "fun": lambda w: target_volatility**2 - self._variance(w)},
     ]
-
-    best_res = None
-    best_ret = -float("inf")
-
-    for x0 in self._get_initial_guesses():
-      res = minimize(
-        objective,
-        x0=x0,
-        method="SLSQP",
-        bounds=self.bounds,
-        constraints=constraints,
-        options={"ftol": 1e-12, "maxiter": 1000},
-      )
-      if res.success and -res.fun > best_ret:
-        best_ret = -res.fun
-        best_res = res
-
-    if best_res is None or not best_res.success:
+    res, msg = self._solve(objective, constraints, f"target-volatility {target_volatility:.6f}")
+    if res is None:
+      logger.warning(msg)
       return None
-
-    w_opt = best_res.x
-    w_opt = np.clip(w_opt, 0.0, 1.0)
-    w_opt = w_opt / np.sum(w_opt)
-
-    ret = self.portfolio_return(w_opt)
-    vol = self.portfolio_volatility(w_opt)
-    sr = (ret - self.risk_free_rate) / vol if vol > 1e-8 else 0.0
-    w_dict = {a: float(w) for a, w in zip(self.assets, w_opt, strict=False)}
-
-    return PortfolioStats(
-      expected_return=ret,
-      volatility=vol,
-      sharpe_ratio=sr,
-      weights=w_dict,
-    )
+    return self._stats(self._finalize_weights(res.x), msg)
 
   def calculate_efficient_frontier(
     self,
@@ -400,38 +351,30 @@ class EfficientFrontierEngine:
     max_sharpe = self.optimize_max_sharpe()
 
     frontier_points: list[FrontierPoint] = []
+    failed_points = 0
 
     if grid_mode == "volatility":
-      min_vol = gmv.volatility
-      max_vol = float(np.max(self.ann_vol_arr))
-      target_vols = np.linspace(min_vol, max_vol, num_points)
-      for vol_target in target_vols:
-        pt = self.optimize_target_volatility(vol_target)
-        if pt is not None:
-          frontier_points.append(
-            FrontierPoint(
-              expected_return=pt.expected_return,
-              volatility=pt.volatility,
-              sharpe_ratio=pt.sharpe_ratio,
-              weights=pt.weights,
-            )
-          )
+      targets = np.linspace(gmv.volatility, float(np.max(self.ann_vol_arr)), num_points)
+      solver = self.optimize_target_volatility
     else:
-      # Return grid mode
-      max_possible_return = float(np.max(self.ann_returns_arr))
-      min_frontier_return = gmv.expected_return
-      target_returns = np.linspace(min_frontier_return, max_possible_return, num_points)
-      for ret_target in target_returns:
-        pt = self.optimize_target_return(ret_target)
-        if pt is not None:
-          frontier_points.append(
-            FrontierPoint(
-              expected_return=pt.expected_return,
-              volatility=pt.volatility,
-              sharpe_ratio=pt.sharpe_ratio,
-              weights=pt.weights,
-            )
-          )
+      targets = np.linspace(gmv.expected_return, float(np.max(self.ann_returns_arr)), num_points)
+      solver = self.optimize_target_return
+
+    for target in targets:
+      pt = solver(float(target))
+      if pt is None:
+        failed_points += 1
+        continue
+      frontier_points.append(
+        FrontierPoint(
+          expected_return=pt.expected_return,
+          volatility=pt.volatility,
+          sharpe_ratio=pt.sharpe_ratio,
+          weights=pt.weights,
+        )
+      )
+    if failed_points:
+      logger.warning("%d of %d frontier points did not converge", failed_points, num_points)
 
     # Sort frontier points by volatility ascending
     frontier_points.sort(key=lambda p: p.volatility)
@@ -476,14 +419,12 @@ class EfficientFrontierEngine:
       efficiency_gap["max_sharpe"] = max_sharpe.sharpe_ratio
       efficiency_gap["sharpe_gap"] = max_sharpe.sharpe_ratio - current_port_stats.sharpe_ratio
 
-    # Optional Random Portfolios Cloud
+    # Optional Random Portfolios Cloud (long-only Dirichlet draws)
     random_df = None
     if include_random_portfolios > 0:
-      if seed is not None:
-        np.random.seed(seed)
-      alpha = np.ones(self.num_assets)
-      raw_weights = np.random.dirichlet(alpha, size=include_random_portfolios)
-      rand_rets = np.dot(raw_weights, self.ann_returns_arr)
+      rng = np.random.default_rng(seed)
+      raw_weights = rng.dirichlet(np.ones(self.num_assets), size=include_random_portfolios)
+      rand_rets = raw_weights @ self.ann_returns_arr
       rand_vols = np.sqrt(np.einsum("ij,jk,ik->i", raw_weights, self.ann_cov_matrix, raw_weights))
       rand_sharpes = np.where(rand_vols > 1e-8, (rand_rets - self.risk_free_rate) / rand_vols, 0.0)
 
@@ -498,8 +439,8 @@ class EfficientFrontierEngine:
 
     return EfficientFrontierResult(
       assets=self.assets,
-      asset_returns={a: float(r) for a, r in zip(self.assets, self.ann_returns_arr, strict=False)},
-      asset_volatilities={a: float(v) for a, v in zip(self.assets, self.ann_vol_arr, strict=False)},
+      asset_returns={a: float(r) for a, r in zip(self.assets, self.ann_returns_arr, strict=True)},
+      asset_volatilities={a: float(v) for a, v in zip(self.assets, self.ann_vol_arr, strict=True)},
       correlation_matrix=self.corr_matrix,
       covariance_matrix=self.cov_df,
       risk_free_rate=self.risk_free_rate,
@@ -510,4 +451,5 @@ class EfficientFrontierEngine:
       capital_allocation_line=cal_points,
       efficiency_gap=efficiency_gap,
       random_portfolios=random_df,
+      failed_frontier_points=failed_points,
     )
