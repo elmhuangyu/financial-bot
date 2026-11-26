@@ -3,10 +3,15 @@ import { ref, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { marked } from "marked";
 import katex from "katex";
 import markedKatex from "marked-katex-extension";
-import mermaid from "mermaid";
+import DOMPurify from "dompurify";
+import type { Mermaid } from "mermaid";
+import "katex/dist/katex.min.css";
 import type { A2UIMarkdownWidget } from "../../types/a2ui";
 import { useTheme } from "../../composables/useTheme";
+import { maskSensitiveHtml, maskSensitiveText, usePrivacy } from "../../composables/usePrivacy";
+import { runApiUrl } from "../../composables/useRuns";
 import { configureMermaidForTheme } from "../../utils/mermaidTheme";
+import { sanitizeSvg } from "../../utils/sanitize";
 import MermaidModal from "./MermaidModal.vue";
 import { FileText, Copy, Check } from "lucide-vue-next";
 
@@ -16,6 +21,14 @@ const props = defineProps<{
 }>();
 
 const { currentTheme } = useTheme();
+const { isPrivacyMode } = usePrivacy();
+
+// Mermaid is large; load it only when a document actually contains a diagram.
+let mermaidPromise: Promise<Mermaid> | null = null;
+function loadMermaid(): Promise<Mermaid> {
+  mermaidPromise ??= import("mermaid").then((m) => m.default);
+  return mermaidPromise;
+}
 
 const rawContent = ref<string>("");
 const renderedHtml = ref<string>("");
@@ -29,6 +42,7 @@ const activeSvgHtml = ref<string>("");
 let activeContainerEl: HTMLElement | null = null;
 
 let themeObserver: MutationObserver | null = null;
+let loadController: AbortController | null = null;
 
 function escapeHtml(str: string): string {
   return str
@@ -99,10 +113,13 @@ async function renderMermaidDiagrams() {
     await document.fonts.ready;
   }
 
-  // Dynamically re-configure mermaid with active DaisyUI theme colors
-  configureMermaidForTheme();
-
   const containers = markdownContainer.value.querySelectorAll<HTMLElement>(".mermaid-container");
+  if (containers.length === 0) return;
+
+  const mermaid = await loadMermaid();
+  // Dynamically re-configure mermaid with active DaisyUI theme colors
+  configureMermaidForTheme(mermaid);
+
   for (let i = 0; i < containers.length; i++) {
     const el = containers[i];
     const rawCode = decodeURIComponent(el.getAttribute("data-mermaid-code") || "");
@@ -111,7 +128,8 @@ async function renderMermaidDiagrams() {
       const svgId = `mermaid-svg-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 7)}`;
       try {
         const { svg } = await mermaid.render(svgId, code);
-        el.innerHTML = svg;
+        el.innerHTML = sanitizeSvg(svg);
+        if (isPrivacyMode.value) maskTextNodes(el);
 
         // Post-render safety: expand any foreignObject bounds if present
         const svgEl = el.querySelector("svg");
@@ -129,7 +147,7 @@ async function renderMermaidDiagrams() {
         // Clean up any stray error element inserted into the DOM by Mermaid
         const stray = document.getElementById(svgId) || document.getElementById(`d${svgId}`);
         stray?.remove();
-        el.innerHTML = `<pre class="text-xs font-mono text-rose-400 bg-base-300 p-4 rounded-xl overflow-x-auto">${escapeHtml(code)}</pre>`;
+        el.innerHTML = `<pre class="text-xs font-mono text-rose-400 bg-base-300 p-4 rounded-xl overflow-x-auto">${escapeHtml(isPrivacyMode.value ? maskSensitiveText(code) : code)}</pre>`;
       }
     }
   }
@@ -174,14 +192,25 @@ function handleMarkdownClick(e: MouseEvent) {
   }
 }
 
+function maskTextNodes(root: Node) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n.nodeValue) n.nodeValue = maskSensitiveText(n.nodeValue);
+  }
+}
+
 async function renderHtmlAndMermaid() {
-  renderedHtml.value = marked.parse(rawContent.value) as string;
+  let html = marked.parse(rawContent.value) as string;
+  if (isPrivacyMode.value) html = maskSensitiveHtml(html);
+  // Sanitize last so nothing after it can reintroduce markup.
+  renderedHtml.value = DOMPurify.sanitize(html);
   await nextTick();
   await renderMermaidDiagrams();
 }
 
 async function loadMarkdownContent() {
   if (props.widget.content) {
+    loadController?.abort();
     rawContent.value = props.widget.content;
     isLoading.value = false;
     await renderHtmlAndMermaid();
@@ -189,25 +218,36 @@ async function loadMarkdownContent() {
   }
 
   if (props.widget.sourceMd) {
+    loadController?.abort();
+    const ctrl = new AbortController();
+    loadController = ctrl;
     isLoading.value = true;
     try {
       const res = await fetch(
-        `/api/runs/${props.runId}/file?name=${encodeURIComponent(props.widget.sourceMd)}`,
+        `${runApiUrl(props.runId, "file")}?name=${encodeURIComponent(props.widget.sourceMd)}`,
+        { signal: ctrl.signal },
       );
+      if (ctrl.signal.aborted) return;
       if (res.ok) {
         rawContent.value = await res.text();
       }
     } catch (e) {
+      if (ctrl.signal.aborted) return;
       console.error(e);
     } finally {
-      isLoading.value = false;
+      if (loadController === ctrl) {
+        isLoading.value = false;
+        loadController = null;
+      }
     }
+    if (ctrl.signal.aborted) return;
     await renderHtmlAndMermaid();
   }
 }
 
 function copyContent() {
-  navigator.clipboard.writeText(rawContent.value);
+  const text = isPrivacyMode.value ? maskSensitiveText(rawContent.value) : rawContent.value;
+  navigator.clipboard.writeText(text);
   copied.value = true;
   setTimeout(() => {
     copied.value = false;
@@ -234,6 +274,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  loadController?.abort();
   if (themeObserver) {
     themeObserver.disconnect();
     themeObserver = null;
@@ -247,6 +288,10 @@ watch(
   },
   { deep: true },
 );
+
+watch(isPrivacyMode, () => {
+  renderHtmlAndMermaid();
+});
 
 watch(currentTheme, async () => {
   await nextTick();

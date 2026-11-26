@@ -1,4 +1,4 @@
-import mermaid from "mermaid";
+import type { Mermaid } from "mermaid";
 import { formatHex, parse, oklch, type Color } from "culori";
 import { THEMES } from "../composables/useTheme";
 
@@ -371,7 +371,7 @@ export function getDaisyUIThemeColors() {
   };
 }
 
-export function configureMermaidForTheme() {
+export function configureMermaidForTheme(mermaid: Mermaid) {
   const colors = getDaisyUIThemeColors();
   const palette = colors.piePalette;
 
@@ -491,6 +491,6 @@ export function configureMermaidForTheme() {
       useMaxWidth: true,
       textPosition: 0.65,
     },
-    securityLevel: "loose",
+    securityLevel: "strict",
   });
 }

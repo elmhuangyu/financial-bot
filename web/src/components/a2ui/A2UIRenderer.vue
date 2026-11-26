@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, watch } from "vue";
+import { ref, computed, watch, defineAsyncComponent, type Component } from "vue";
 import type { A2UIManifest, A2UITab } from "../../types/a2ui";
 import A2UIKpiGrid from "./A2UIKpiGrid.vue";
 import A2UIChart from "./A2UIChart.vue";
 import A2UIDataTable from "./A2UIDataTable.vue";
 import A2UIHoldingsTable from "./A2UIHoldingsTable.vue";
-import A2UIMarkdown from "./A2UIMarkdown.vue";
+// Markdown pulls in marked/KaTeX (and lazily Mermaid); load it on demand.
+const A2UIMarkdown = defineAsyncComponent(() => import("./A2UIMarkdown.vue"));
 import A2UIKeyValList from "./A2UIKeyValList.vue";
 import {
   Layers,
@@ -33,7 +34,7 @@ const sortedTabs = computed<A2UITab[]>(() => {
   );
 });
 
-const iconMap: Record<string, any> = {
+const iconMap: Record<string, Component> = {
   layers: Layers,
   activity: Activity,
   table: Table2,
@@ -99,15 +100,15 @@ function getActiveTab(): A2UITab | undefined {
       <div v-if="getActiveTab()?.layout === 'grid-2'" class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <template v-for="w in getActiveTab()?.widgets" :key="w.id">
           <div :class="w.colSpan === 2 ? 'lg:col-span-2' : ''">
-            <A2UIChart v-if="w.type === 'chart'" :widget="w as any" />
+            <A2UIChart v-if="w.type === 'chart'" :widget="w" />
             <A2UIHoldingsTable
               v-else-if="w.type === 'holdings-table'"
-              :widget="w as any"
+              :widget="w"
               :run-id="runId"
             />
-            <A2UIDataTable v-else-if="w.type === 'data-table'" :widget="w as any" :run-id="runId" />
-            <A2UIMarkdown v-else-if="w.type === 'markdown'" :widget="w as any" :run-id="runId" />
-            <A2UIKeyValList v-else-if="w.type === 'key-val-list'" :widget="w as any" />
+            <A2UIDataTable v-else-if="w.type === 'data-table'" :widget="w" :run-id="runId" />
+            <A2UIMarkdown v-else-if="w.type === 'markdown'" :widget="w" :run-id="runId" />
+            <A2UIKeyValList v-else-if="w.type === 'key-val-list'" :widget="w" />
           </div>
         </template>
       </div>
@@ -115,15 +116,11 @@ function getActiveTab(): A2UITab | undefined {
       <!-- Stacked Layout (Default) -->
       <div v-else class="space-y-6">
         <template v-for="w in getActiveTab()?.widgets" :key="w.id">
-          <A2UIChart v-if="w.type === 'chart'" :widget="w as any" />
-          <A2UIHoldingsTable
-            v-else-if="w.type === 'holdings-table'"
-            :widget="w as any"
-            :run-id="runId"
-          />
-          <A2UIDataTable v-else-if="w.type === 'data-table'" :widget="w as any" :run-id="runId" />
-          <A2UIMarkdown v-else-if="w.type === 'markdown'" :widget="w as any" :run-id="runId" />
-          <A2UIKeyValList v-else-if="w.type === 'key-val-list'" :widget="w as any" />
+          <A2UIChart v-if="w.type === 'chart'" :widget="w" />
+          <A2UIHoldingsTable v-else-if="w.type === 'holdings-table'" :widget="w" :run-id="runId" />
+          <A2UIDataTable v-else-if="w.type === 'data-table'" :widget="w" :run-id="runId" />
+          <A2UIMarkdown v-else-if="w.type === 'markdown'" :widget="w" :run-id="runId" />
+          <A2UIKeyValList v-else-if="w.type === 'key-val-list'" :widget="w" />
         </template>
       </div>
     </div>

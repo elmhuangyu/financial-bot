@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
+import { sanitizeSvg } from "../../utils/sanitize";
 import { ZoomIn, ZoomOut, RotateCcw, Maximize2, X, Move, Scan } from "lucide-vue-next";
 
 const props = defineProps<{
@@ -11,6 +12,9 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "close"): void;
 }>();
+
+// Defense in depth: never inject unsanitized markup.
+const safeSvgHtml = computed(() => sanitizeSvg(props.svgHtml));
 
 const canvasRef = ref<HTMLElement | null>(null);
 const transformRef = ref<HTMLElement | null>(null);
@@ -373,7 +377,7 @@ watch(
               transformOrigin: 'center center',
               transition: isDragging || isPinching ? 'none' : 'transform 0.08s ease-out',
             }"
-            v-html="svgHtml"
+            v-html="safeSvgHtml"
           ></div>
         </div>
 
