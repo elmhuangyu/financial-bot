@@ -1,15 +1,31 @@
-"""Generic holding enrichment and classification engine without hardcoded tickers."""
+"""Generic holding enrichment and classification engine without hardcoded tickers.
 
+Classification is derived from market-data metadata (``quoteType``, fund ``categoryName``, fund
+asset-class mix, issuer ``country``) and from the statement's own asset category. Listing currency
+is used only for FX conversion and symbol resolution, never to infer economic exposure.
+"""
+
+import logging
 import re
+from collections.abc import Iterable, Mapping
+from typing import Any
 
-import yfinance as yf
-from yfinance.exceptions import YFException
-
+from src.core.market_data import (
+  DEFAULT_CURRENCY_SUFFIXES,
+  DEFAULT_EXCHANGE_SUFFIXES,
+  TickerFactory,
+  default_ticker_factory,
+  resolve_market_symbol,
+)
 from src.core.models import (
   Account,
+  AssetClass,
   EnrichedHolding,
+  MissingFXRateError,
   Position,
 )
+
+logger = logging.getLogger(__name__)
 
 # Standard GICS sector normalization
 GICS_SECTOR_KEYWORDS = {
@@ -37,13 +53,54 @@ GICS_SECTOR_KEYWORDS = {
   "digital assets": "Digital Assets",
 }
 
-# IBKR to Yahoo Finance ticker mapping for special cases (e.g. Canadian TSX tickers, dual share classes)
-IBKR_TO_YFINANCE_MAP: dict[str, str] = {
-  "BRK B": "BRK-B",
-  "CCO": "CCO.TO",  # Cameco Corporation (TSX)
-  "ENB": "ENB.TO",  # Enbridge Inc. (TSX)
-  "SPYM": "SPLG",  # SPDR Portfolio S&P 500 ETF
-}
+# Statement asset categories that are never sent to market-data lookups as equities.
+DERIVATIVE_CATEGORIES = frozenset({"Options", "Futures", "Warrants", "Futures Options"})
+BOND_CATEGORIES = frozenset({"Bonds", "Treasury Bills"})
+CASH_CATEGORIES = frozenset({"Cash", "Forex"})
+
+FUND_SUBCLASSES = frozenset(
+  {
+    "Broad Index ETF",
+    "Sector ETF",
+    "Factor / Strategy ETF",
+    "Thematic ETF",
+    "Index Mutual Fund",
+    "Mutual Fund",
+    "ETF",
+    "Bond ETF",
+    "Bond Fund",
+    "Money Market Fund",
+    "Multi-Asset Fund",
+    "Crypto ETF",
+  }
+)
+
+UNRESOLVED = "Unresolved"
+
+# Morningstar-style category taxonomy: style boxes without a region qualifier denote US equity.
+_STYLE_BOX_RE = re.compile(r"^(?:large|mid-cap|mid|small)\s+(?:blend|growth|value)$")
+_INTL_CATEGORY_TOKENS = (
+  "foreign",
+  "international",
+  "global",
+  "world",
+  "emerging",
+  "europe",
+  "pacific",
+  "asia",
+  "japan",
+  "china",
+  "india",
+  "latin america",
+  "eafe",
+  "ex-us",
+  "ex us",
+  "non-us",
+)
+_BROAD_CATEGORY_RE = re.compile(
+  r"(?:^|\s)(?:large|mid-cap|mid|small)\s+(?:blend|growth|value)$|equity$|large stock$"
+  r"|emerging mkts$|emerging markets$"
+)
 
 
 def normalize_sector_name(raw_name: str | None) -> str:
@@ -56,220 +113,381 @@ def normalize_sector_name(raw_name: str | None) -> str:
   return raw_name.strip()
 
 
+def region_from_fund_category(category: str) -> AssetClass | None:
+  """Equity region implied by a fund's Morningstar-style category (None if not determinable)."""
+  c = category.strip().lower()
+  if not c:
+    return None
+  if "canad" in c:
+    return AssetClass.CANADIAN_EQUITIES
+  if any(tok in c for tok in _INTL_CATEGORY_TOKENS):
+    return AssetClass.INTERNATIONAL_EQUITIES
+  if "u.s." in c or c.startswith("us ") or "united states" in c or _STYLE_BOX_RE.match(c):
+    return AssetClass.US_EQUITIES
+  return None
+
+
+def region_from_country(country: str) -> AssetClass | None:
+  """Equity region from an issuer's country of domicile/headquarters."""
+  c = country.strip().lower()
+  if not c:
+    return None
+  if c in ("united states", "united states of america", "us", "usa"):
+    return AssetClass.US_EQUITIES
+  if c == "canada":
+    return AssetClass.CANADIAN_EQUITIES
+  return AssetClass.INTERNATIONAL_EQUITIES
+
+
+def fund_asset_mix(raw: Any) -> dict[str, float]:
+  """Map a yfinance ``asset_classes`` dict to {stock, bond, cash, other} fractions."""
+  if not isinstance(raw, Mapping) or not raw:
+    return {}
+
+  def g(key: str) -> float:
+    try:
+      return float(raw.get(key) or 0.0)
+    except TypeError, ValueError:
+      return 0.0
+
+  mix = {
+    "stock": g("stockPosition"),
+    "bond": g("bondPosition"),
+    "cash": g("cashPosition"),
+    "other": g("otherPosition") + g("preferredPosition") + g("convertiblePosition"),
+  }
+  return mix if any(v != 0.0 for v in mix.values()) else {}
+
+
+def fetch_symbol_metadata(ticker_factory: TickerFactory, market_symbol: str) -> dict | None:
+  """Query a market-data provider. Returns None (and logs a warning) if the lookup fails."""
+  try:
+    t = ticker_factory(market_symbol)
+    data = t.info or {}
+  except Exception as exc:  # noqa: BLE001 - provider/network boundary
+    logger.warning("Market-data lookup failed for %s: %s", market_symbol, exc)
+    return None
+
+  short_name = data.get("shortName") or ""
+  long_name = data.get("longName") or ""
+  quote_type = (data.get("quoteType") or "").upper()
+  if not quote_type and not short_name and not long_name:
+    logger.warning("No market-data metadata returned for %s", market_symbol)
+    return None
+
+  category = data.get("category") or ""
+  fund_family = data.get("fundFamily") or ""
+  industry = data.get("industry") or ""
+  legal_type = ""
+  asset_mix: dict[str, float] = {}
+  is_fund = quote_type in ("ETF", "MUTUALFUND")
+
+  if quote_type not in ("EQUITY", "CRYPTOCURRENCY", "CURRENCY", "INDEX"):
+    try:
+      fd = t.funds_data
+      overview = getattr(fd, "fund_overview", None) or {}
+      if isinstance(overview, Mapping) and overview.get("legalType"):
+        is_fund = True
+        legal_type = str(overview.get("legalType") or "")
+        category = overview.get("categoryName") or category
+        fund_family = overview.get("family") or fund_family
+      asset_mix = fund_asset_mix(getattr(fd, "asset_classes", None))
+    except Exception as exc:  # noqa: BLE001 - optional fund details
+      logger.debug("Fund details unavailable for %s: %s", market_symbol, exc)
+
+  if is_fund and quote_type not in ("ETF", "MUTUALFUND"):
+    quote_type = "ETF" if "exchange traded" in legal_type.lower() else "MUTUALFUND"
+
+  return {
+    "name": short_name or long_name or market_symbol,
+    "longName": long_name,
+    "quoteType": quote_type or "EQUITY",
+    "category": category,
+    "sector": data.get("sector") or "",
+    "industry": industry or legal_type,
+    "country": data.get("country") or "",
+    "fundFamily": fund_family,
+    "is_fund": is_fund,
+    "asset_mix": asset_mix,
+  }
+
+
 class HoldingEnricher:
-  """Generic enricher that derives classification and metadata dynamically from Yahoo Finance."""
+  """Generic enricher that derives classification and metadata dynamically from market data.
+
+  :param account_map: account_id -> Account metadata
+  :param custom_overrides: statement symbol -> explicit classification (unlisted/private funds)
+  :param ticker_map: optional statement symbol -> market-data symbol overrides
+  :param ticker_factory: market-data provider (defaults to yfinance); inject a fake in tests
+  :param exchange_suffixes: listing exchange -> Yahoo suffix (defaults to Yahoo convention)
+  :param currency_suffixes: listing currency -> Yahoo suffix fallback when exchange is unknown
+  """
 
   def __init__(
     self,
     account_map: dict[str, Account] | None = None,
-    custom_overrides: dict[str, dict[str, str]] | None = None,
+    custom_overrides: dict[str, dict[str, Any]] | None = None,
     ticker_map: dict[str, str] | None = None,
+    ticker_factory: TickerFactory | None = None,
+    exchange_suffixes: Mapping[str, str] | None = None,
+    currency_suffixes: Mapping[str, str] | None = None,
   ):
     self.account_map = account_map or {}
     self.custom_overrides = custom_overrides or {}
-    self.ticker_map = {**IBKR_TO_YFINANCE_MAP, **(ticker_map or {})}
+    self.ticker_map = dict(ticker_map or {})
+    self.ticker_factory = ticker_factory or default_ticker_factory
+    self.exchange_suffixes = (
+      DEFAULT_EXCHANGE_SUFFIXES if exchange_suffixes is None else exchange_suffixes
+    )
+    self.currency_suffixes = (
+      DEFAULT_CURRENCY_SUFFIXES if currency_suffixes is None else currency_suffixes
+    )
+    # market symbol -> metadata. Only successful lookups are cached.
     self._yf_cache: dict[str, dict] = {}
 
-  def fetch_ticker_metadata(self, symbols: set[str]) -> dict[str, dict]:
-    """Dynamically queries Yahoo Finance for unknown symbols."""
-    needed = [
-      s
-      for s in symbols
-      if s not in self._yf_cache and s not in self.custom_overrides and not s.endswith(".CASH")
-    ]
+  # ----------------------------------------------------------------------------------------------
+  # Symbol resolution & metadata
+  # ----------------------------------------------------------------------------------------------
 
-    for sym in needed:
-      yf_sym = self.ticker_map.get(sym, sym)
+  def resolve_symbol(self, pos: Position) -> str:
+    return resolve_market_symbol(
+      pos.symbol,
+      currency=pos.currency,
+      listing_exchange=pos.listing_exchange,
+      overrides=self.ticker_map,
+      exchange_suffixes=self.exchange_suffixes,
+      currency_suffixes=self.currency_suffixes,
+    )
 
-      try:
-        t = yf.Ticker(yf_sym)
-        data = t.info
-        short_name = data.get("shortName") or ""
-        long_name = data.get("longName") or ""
-        name = short_name or long_name or sym
-        full_name = f"{short_name} {long_name}".strip()
-        quote_type = (data.get("quoteType") or "EQUITY").upper()
-        category = data.get("category") or ""
-        sector = data.get("sector") or ""
-        industry = data.get("industry") or ""
-        country = data.get("country") or ("Canada" if yf_sym.endswith(".TO") else "US")
-        fund_family = data.get("fundFamily") or ""
-        is_fund = False
+  def _needs_lookup(self, pos: Position) -> bool:
+    return not (
+      self._is_cash(pos)
+      or pos.symbol in self.custom_overrides
+      or pos.asset_category in DERIVATIVE_CATEGORIES
+      or pos.asset_category in BOND_CATEGORIES
+    )
 
-        # 1. Primary Structured check via yfinance FundsData API
-        try:
-          fd = t.funds_data
-          overview = getattr(fd, "fund_overview", {}) or {}
-          if overview and isinstance(overview, dict) and overview.get("legalType"):
-            is_fund = True
-            quote_type = (
-              "ETF" if "Exchange Traded" in str(overview.get("legalType", "")) else "MUTUALFUND"
-            )
-            category = overview.get("categoryName") or category
-            fund_family = overview.get("family") or fund_family
-            industry = overview.get("legalType") or industry or "Exchange Traded Fund"
-        except KeyError, ValueError, OSError, RuntimeError, AttributeError, TypeError, YFException:
-          pass
+  def _lookup(self, market_symbol: str) -> dict | None:
+    if market_symbol in self._yf_cache:
+      return self._yf_cache[market_symbol]
+    meta = fetch_symbol_metadata(self.ticker_factory, market_symbol)
+    if meta is not None:
+      self._yf_cache[market_symbol] = meta
+    return meta
 
-        # 2. Strict fallback only if funds_data is unavailable but legal name explicitly specifies ETF/Index Fund/Trust
-        if (
-          not is_fund
-          and quote_type == "EQUITY"
-          and re.search(r"\b(ETF|Index Fund|Trust)\b", full_name, re.IGNORECASE)
-        ):
-          quote_type = "ETF"
-          is_fund = True
-
-        if (quote_type == "ETF" or is_fund) and not category and not sector:
-          if any(k in full_name.lower() for k in ["s&p 500", "s&p500", "spdr portfolio s&p"]):
-            category = "Large Blend"
-            industry = "S&P 500 Index"
-          elif "nasdaq" in full_name.lower() or "qqq" in full_name.lower():
-            category = "Large Growth"
-            industry = "NASDAQ 100 Index"
-
-        self._yf_cache[sym] = {
-          "name": name,
-          "quoteType": quote_type,
-          "category": category,
-          "sector": sector,
-          "industry": industry,
-          "country": country,
-          "fundFamily": fund_family,
-          "is_fund": is_fund or (quote_type in ["ETF", "MUTUALFUND"]),
-        }
-      except KeyError, ValueError, OSError, RuntimeError, AttributeError, TypeError, YFException:
-        self._yf_cache[sym] = {
-          "name": sym,
-          "quoteType": "EQUITY",
-          "category": "",
-          "sector": "Other",
-          "industry": "Other",
-          "country": "US",
-          "fundFamily": "",
-          "is_fund": False,
-        }
-
+  def fetch_metadata(self, positions: Iterable[Position]) -> dict[str, dict]:
+    """Prefetch metadata for positions that require a market-data lookup."""
+    for pos in positions:
+      if self._needs_lookup(pos):
+        self._lookup(self.resolve_symbol(pos))
     return self._yf_cache
 
-  def enrich_position(self, pos: Position, cad_to_usd: float) -> EnrichedHolding:
+  def fetch_ticker_metadata(self, symbols: Iterable[str]) -> dict[str, dict]:
+    """Prefetch metadata for bare symbols (resolved with overrides and share-class rules only)."""
+    for sym in symbols:
+      if sym in self.custom_overrides or sym.endswith(".CASH"):
+        continue
+      self._lookup(resolve_market_symbol(sym, overrides=self.ticker_map))
+    return self._yf_cache
+
+  # ----------------------------------------------------------------------------------------------
+  # FX
+  # ----------------------------------------------------------------------------------------------
+
+  @staticmethod
+  def _rate(fx_rates: Mapping[str, float], currency: str) -> float:
+    if currency == "USD":
+      return float(fx_rates.get("USD", 1.0))
+    if currency not in fx_rates:
+      raise MissingFXRateError(
+        f"No FX rate (to USD) for currency {currency!r}; known: {sorted(fx_rates)}"
+      )
+    return float(fx_rates[currency])
+
+  # ----------------------------------------------------------------------------------------------
+  # Classification
+  # ----------------------------------------------------------------------------------------------
+
+  @staticmethod
+  def _is_cash(pos: Position) -> bool:
+    return pos.symbol.endswith(".CASH") or pos.asset_category in CASH_CATEGORIES
+
+  @staticmethod
+  def _classify_from_metadata(info: dict, market_symbol: str) -> dict[str, Any]:
+    quote_type = info.get("quoteType", "EQUITY")
+    category = info.get("category", "") or ""
+    raw_sector = info.get("sector", "") or ""
+    raw_industry = info.get("industry", "") or ""
+    is_fund = bool(info.get("is_fund")) or quote_type in ("ETF", "MUTUALFUND")
+    cat_lower = category.lower()
+    fund_kind = "ETF" if quote_type == "ETF" else "Mutual Fund"
+
+    if quote_type == "CRYPTOCURRENCY" or "digital asset" in cat_lower or "crypto" in cat_lower:
+      return {
+        "asset_class": AssetClass.DIGITAL_ASSETS,
+        "asset_subclass": "Crypto ETF" if is_fund else "Cryptocurrency",
+        "sector": "Digital Assets",
+        "industry": raw_industry or category or "Digital Assets",
+        "is_fund": is_fund,
+      }
+
+    if not is_fund:
+      region = region_from_country(info.get("country", "") or "")
+      return {
+        "asset_class": region or AssetClass.OTHER,
+        "asset_subclass": "Individual Stock",
+        "sector": normalize_sector_name(raw_sector),
+        "industry": raw_industry or "Other",
+        "is_fund": False,
+      }
+
+    mix = info.get("asset_mix") or {}
+    industry = (
+      raw_industry or category or ("Exchange Traded Fund" if fund_kind == "ETF" else "Fund")
+    )
+    if mix:
+      dominant = max(mix, key=lambda k: mix[k])
+      if mix[dominant] >= 0.5 and dominant == "bond":
+        return {
+          "asset_class": AssetClass.FIXED_INCOME,
+          "asset_subclass": f"Bond {'ETF' if fund_kind == 'ETF' else 'Fund'}",
+          "sector": "Fixed Income",
+          "industry": industry,
+          "is_fund": True,
+        }
+      if mix[dominant] >= 0.5 and dominant == "cash":
+        return {
+          "asset_class": AssetClass.CASH_EQUIVALENTS,
+          "asset_subclass": "Money Market Fund",
+          "sector": "Cash",
+          "industry": industry,
+          "is_fund": True,
+        }
+      if mix[dominant] < 0.5:
+        return {
+          "asset_class": AssetClass.OTHER,
+          "asset_subclass": "Multi-Asset Fund",
+          "sector": f"Multi-Asset / {category}" if category else "Multi-Asset",
+          "industry": industry,
+          "is_fund": True,
+        }
+    if "commodit" in cat_lower:
+      return {
+        "asset_class": AssetClass.COMMODITIES,
+        "asset_subclass": fund_kind,
+        "sector": "Commodities",
+        "industry": industry,
+        "is_fund": True,
+      }
+
+    region = region_from_fund_category(category)
+    if region is None:
+      # Morningstar convention: US-domiciled funds' categories omit the region for US equity.
+      us_listed = "." not in market_symbol
+      region = AssetClass.US_EQUITIES if (us_listed and category) else AssetClass.OTHER
+      if region is AssetClass.OTHER:
+        logger.warning(
+          "Could not infer equity region for fund %s (category %r)", market_symbol, category
+        )
+
+    if _BROAD_CATEGORY_RE.search(cat_lower):
+      subclass = "Broad Index ETF" if fund_kind == "ETF" else "Index Mutual Fund"
+      sector = f"Broad Market / {category}"
+    else:
+      subclass = "Sector ETF" if fund_kind == "ETF" else "Mutual Fund"
+      sector = normalize_sector_name(raw_sector or category) if category or raw_sector else "Other"
+    return {
+      "asset_class": region,
+      "asset_subclass": subclass,
+      "sector": sector,
+      "industry": industry,
+      "is_fund": True,
+    }
+
+  def enrich_position(self, pos: Position, fx_rates: Mapping[str, float]) -> EnrichedHolding:
+    """Enrich a position.
+
+    :param fx_rates: currency -> USD per unit of that currency (e.g. {"CAD": 0.73, "EUR": 1.08}).
+      USD is implicitly 1.0. A "CAD" rate is required to populate the CAD-denominated fields.
+      Raises MissingFXRateError for any currency without a rate.
+    """
+    if not isinstance(fx_rates, Mapping):
+      raise TypeError("fx_rates must be a mapping of currency -> USD rate, e.g. {'CAD': 0.73}")
+
     acc = self.account_map.get(pos.account_id)
     owner = acc.owner if acc else "Unknown"
     account_type = acc.account_type if acc else "Unknown"
-    tax_treatment = (
-      acc.tax_treatment.value
-      if acc and hasattr(acc.tax_treatment, "value")
-      else (str(acc.tax_treatment) if acc else "Unknown")
-    )
+    tax_treatment = str(acc.tax_treatment) if acc else "Unknown"
     label = acc.label if acc else pos.account_id
 
-    # Currency conversion
     curr = pos.currency
-    val_local = pos.market_value
-    cost_local = pos.cost_basis
-    pnl_local = pos.unrealized_pl
+    to_usd = self._rate(fx_rates, curr)
+    usd_to_cad = 1.0 / self._rate(fx_rates, "CAD")
 
-    if curr == "USD":
-      val_usd = val_local
-      val_cad = val_local / cad_to_usd if cad_to_usd else val_local
-      cost_usd = cost_local
-      cost_cad = cost_local / cad_to_usd if cad_to_usd else cost_local
-      pnl_usd = pnl_local
-      pnl_cad = pnl_local / cad_to_usd if cad_to_usd else pnl_local
-    else:  # CAD
-      val_cad = val_local
-      val_usd = val_local * cad_to_usd
-      cost_cad = cost_local
-      cost_usd = cost_local * cad_to_usd
-      pnl_cad = pnl_local
-      pnl_usd = pnl_local * cad_to_usd
+    def conv(v: float | None, factor: float) -> float | None:
+      return None if v is None else v * factor
 
-    # 1. Cash handling
-    if pos.symbol.endswith(".CASH") or pos.asset_category == "Cash":
+    val_usd = pos.market_value * to_usd
+    cost_usd = conv(pos.cost_basis, to_usd)
+    pnl_usd = conv(pos.unrealized_pl, to_usd)
+
+    market_symbol = ""
+    resolved = True
+
+    if self._is_cash(pos):
       asset_name = f"{curr} Cash / Settlement"
-      asset_class = "Cash & Equivalents"
-      asset_subclass = "Cash"
-      sector = "Cash"
-      industry = "Cash & Money Market"
-
-    # 2. Custom override (e.g. unlisted/private funds)
+      cls = {
+        "asset_class": AssetClass.CASH_EQUIVALENTS,
+        "asset_subclass": "Cash",
+        "sector": "Cash",
+        "industry": "Cash & Money Market",
+        "is_fund": False,
+      }
     elif pos.symbol in self.custom_overrides:
       meta = self.custom_overrides[pos.symbol]
       asset_name = meta.get("name", pos.symbol)
-      asset_class = meta.get("asset_class", "US Equities")
-      asset_subclass = meta.get("asset_subclass", "Mutual Fund")
-      sector = meta.get("sector", "Other")
-      industry = meta.get("industry", "Other")
-
-    # 3. Dynamic derivation from Yahoo Finance metadata
+      subclass = meta.get("asset_subclass", "Mutual Fund")
+      cls = {
+        "asset_class": meta.get("asset_class", AssetClass.OTHER),
+        "asset_subclass": subclass,
+        "sector": meta.get("sector", "Other"),
+        "industry": meta.get("industry", "Other"),
+        "is_fund": bool(meta.get("is_fund", subclass in FUND_SUBCLASSES)),
+      }
+    elif pos.asset_category in DERIVATIVE_CATEGORIES:
+      asset_name = pos.symbol
+      cls = {
+        "asset_class": AssetClass.DERIVATIVES,
+        "asset_subclass": pos.asset_category.rstrip("s") or "Derivative",
+        "sector": "Derivatives",
+        "industry": pos.asset_category,
+        "is_fund": False,
+      }
+    elif pos.asset_category in BOND_CATEGORIES:
+      asset_name = pos.symbol
+      cls = {
+        "asset_class": AssetClass.FIXED_INCOME,
+        "asset_subclass": "Individual Bond",
+        "sector": "Fixed Income",
+        "industry": pos.asset_category,
+        "is_fund": False,
+      }
     else:
-      info = self._yf_cache.get(pos.symbol, {})
-      asset_name = info.get("name") or pos.symbol
-      quote_type = info.get("quoteType", "EQUITY")
-      category = info.get("category", "")
-      raw_sector = info.get("sector", "")
-      raw_industry = info.get("industry", "")
-      country = info.get("country", "")
-
-      # Rule: Digital Assets ETF
-      if (
-        category == "Digital Assets"
-        or "Crypto" in category
-        or "Bitcoin" in asset_name
-        or "Ethereum" in asset_name
-      ):
-        asset_class = "Digital Assets"
-        asset_subclass = "Crypto ETF"
-        sector = "Digital Assets"
-        industry = raw_industry or "Digital Assets Trust"
-
-      # Rule: Equity / ETF Regional Classification
-      elif (
-        country == "Canada"
-        or pos.symbol.endswith(".TO")
-        or self.ticker_map.get(pos.symbol, "").endswith(".TO")
-        or curr == "CAD"
-      ):
-        asset_class = "Canadian Equities"
-        if info.get("is_fund") or quote_type in ["ETF", "MUTUALFUND"]:
-          asset_subclass = "ETF"
-          sector = normalize_sector_name(raw_sector or category)
-          industry = raw_industry or category or "Canadian ETF"
-        else:
-          asset_subclass = "Individual Stock"
-          sector = normalize_sector_name(raw_sector)
-          industry = raw_industry or "Other"
-
-      # Rule: US / International ETF
-      elif info.get("is_fund") or quote_type in ["ETF", "MUTUALFUND"]:
-        if any(
-          w in category
-          for w in ["Foreign", "International", "Emerging", "Europe", "Pacific", "Global"]
-        ):
-          asset_class = "International Equities"
-        else:
-          asset_class = "US Equities"
-
-        # Subclass determination
-        if any(
-          b in category for b in ["Large Blend", "Large Growth", "Large Value", "Mid-Cap", "Small"]
-        ) or any(
-          k in asset_name.lower() for k in ["s&p 500", "s&p500", "spdr portfolio s&p", "nasdaq"]
-        ):
-          asset_subclass = "Broad Index ETF"
-          sector = f"Broad Market / {category}" if category else "Broad Market / Large Blend"
-        else:
-          asset_subclass = "Sector ETF"
-          sector = normalize_sector_name(raw_sector or category)
-
-        industry = raw_industry or category or "Exchange Traded Fund"
-
-      # Rule: Single Stock
+      market_symbol = self.resolve_symbol(pos)
+      info = self._lookup(market_symbol)
+      if info is None:
+        resolved = False
+        asset_name = pos.symbol
+        cls = {
+          "asset_class": AssetClass.OTHER,
+          "asset_subclass": UNRESOLVED,
+          "sector": UNRESOLVED,
+          "industry": UNRESOLVED,
+          "is_fund": False,
+        }
       else:
-        asset_class = "US Equities"
-        asset_subclass = "Individual Stock"
-        sector = normalize_sector_name(raw_sector)
-        industry = raw_industry or "Other"
+        asset_name = info.get("name") or pos.symbol
+        cls = self._classify_from_metadata(info, market_symbol)
 
     return EnrichedHolding(
       source=pos.source,
@@ -280,20 +498,23 @@ class HoldingEnricher:
       tax_treatment=tax_treatment,
       symbol=pos.symbol,
       asset_name=asset_name,
-      asset_class=asset_class,
-      asset_subclass=asset_subclass,
-      sector=sector,
-      industry=industry,
+      asset_class=str(cls["asset_class"]),
+      asset_subclass=cls["asset_subclass"],
+      sector=cls["sector"],
+      industry=cls["industry"],
       currency=curr,
       quantity=pos.quantity,
       close_price_local=pos.close_price,
-      cost_basis_local=cost_local,
-      market_value_local=val_local,
-      unrealized_pl_local=pnl_local,
-      market_value_usd=round(val_usd, 2),
-      cost_basis_usd=round(cost_usd, 2),
-      unrealized_pl_usd=round(pnl_usd, 2),
-      market_value_cad=round(val_cad, 2),
-      cost_basis_cad=round(cost_cad, 2),
-      unrealized_pl_cad=round(pnl_cad, 2),
+      cost_basis_local=pos.cost_basis,
+      market_value_local=pos.market_value,
+      unrealized_pl_local=pos.unrealized_pl,
+      market_value_usd=val_usd,
+      cost_basis_usd=cost_usd,
+      unrealized_pl_usd=pnl_usd,
+      market_value_cad=val_usd * usd_to_cad,
+      cost_basis_cad=conv(cost_usd, usd_to_cad),
+      unrealized_pl_cad=conv(pnl_usd, usd_to_cad),
+      market_data_symbol=market_symbol,
+      is_fund=bool(cls["is_fund"]),
+      metadata_resolved=resolved,
     )
